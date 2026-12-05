@@ -8,7 +8,7 @@ from pwdlib import PasswordHash
 from app.core.config import settings
 
 
-# Password hashing using Argon2
+# Password hashing using Argon2.
 password_hasher = PasswordHash.recommended()
 
 
@@ -23,10 +23,6 @@ def verify_password(
 ) -> bool:
     """Verify a password against its stored hash."""
     return password_hasher.verify(plain_password, hashed_password)
-
-
-# In-memory token denylist for logout
-_revoked_tokens: dict[str, datetime] = {}
 
 
 def create_access_token(subject: str) -> str:
@@ -60,30 +56,3 @@ def decode_access_token(token: str) -> dict | None:
         )
     except JWTError:
         return None
-
-
-def revoke_token(token_id: str, expires_at: int | float) -> None:
-    """Add a token to the logout denylist."""
-
-    _revoked_tokens[token_id] = datetime.fromtimestamp(
-        expires_at,
-        tz=timezone.utc,
-    )
-
-
-def is_token_revoked(token_id: str) -> bool:
-    """Check whether a token has been revoked."""
-
-    now = datetime.now(timezone.utc)
-
-    # Remove expired entries from the denylist
-    expired_tokens = [
-        jti
-        for jti, expiry in _revoked_tokens.items()
-        if expiry <= now
-    ]
-
-    for jti in expired_tokens:
-        del _revoked_tokens[jti]
-
-    return token_id in _revoked_tokens

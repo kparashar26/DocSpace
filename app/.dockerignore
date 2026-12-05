@@ -1,0 +1,32 @@
+
+# Python virtual environments
+venv/
+.venv/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Git repository
+.git/
+.gitignore
+
+# Environment and secret files
+.env
+.env.*
+
+# Local logs and temporary files
+*.log
+*.tmp
+
+# Local backups
+backup_*/
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Local model caches
+.cache/
+huggingface/

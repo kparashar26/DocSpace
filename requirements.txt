@@ -17,3 +17,5 @@ Pillow
 pytesseract
 supabase
 qdrant-client
+redis>=5.0,<7.0
+httpx

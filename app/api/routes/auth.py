@@ -1,10 +1,11 @@
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
-from app.core.security import revoke_token
+from app.core.security import decode_access_token
+from app.services.token_revocation_service import TokenRevocationStoreError
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.auth import (
@@ -68,18 +69,36 @@ def login(
 
 @router.post("/logout")
 def logout(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
     current_user: User = Depends(get_current_user),
 ):
-    # get_current_user has already validated the token.
-    from app.core.security import decode_access_token
-
+    # get_current_user has already validated this token.
     payload = decode_access_token(credentials.credentials)
 
-    revoke_token(
-        token_id=payload["jti"],
-        expires_at=payload["exp"],
-    )
+    if not payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Retrieve the shared Redis revocation service.
+    revocation_service = request.app.state.token_revocation_service
+
+    try:
+        # Store the JWT ID until its expiration time.
+        revocation_service.revoke_token(
+            token_id=payload["jti"],
+            expires_at=payload["exp"],
+        )
+
+    except TokenRevocationStoreError as error:
+        # Do not report successful logout if Redis failed.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to complete logout. Please try again.",
+        ) from error
 
     return {"message": "Successfully logged out"}
 

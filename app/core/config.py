@@ -11,6 +11,10 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
 
+    # Shared Redis storage for JWT token revocation.
+    REDIS_URL: str = "redis://localhost:6379/0"
+    REDIS_KEY_PREFIX: str = "docspace:revoked"
+
     # Supabase private document storage.
     SUPABASE_URL: str
     SUPABASE_SECRET_KEY: str
@@ -27,6 +31,17 @@ class Settings(BaseSettings):
     OLLAMA_TIMEOUT_SECONDS: int = 180
     OLLAMA_NUM_CTX: int = 8192
     OLLAMA_TEMPERATURE: float = 0.2
+
+    # Dedicated BGE-M3 embedding service configuration.
+
+    # URL of the separate embedding service.
+    EMBEDDING_SERVICE_URL: str = "http://127.0.0.1:8001"
+
+    # Shared secret used to authenticate embedding requests.
+    EMBEDDING_SERVICE_API_KEY: str
+
+    # Maximum time allowed for embedding generation.
+    EMBEDDING_SERVICE_TIMEOUT_SECONDS: int = 300
 
     # Load configuration from the project's .env file.
     model_config = SettingsConfigDict(

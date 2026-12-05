@@ -1,0 +1,106 @@
+
+services:
+
+  # -------------------------------------------------
+  # 1. Dedicated BGE-M3 embedding service
+  # -------------------------------------------------
+  embedding:
+    build:
+      context: .
+      dockerfile: Dockerfile.embedding
+
+    container_name: docspace-embedding
+
+    # Load the existing application secrets and settings.
+    env_file:
+      - .env
+
+    environment:
+      # Internal authentication key shared with the API.
+      EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
+
+    # Persist downloaded BGE-M3 model files.
+    volumes:
+      - bge_model_cache:/root/.cache/huggingface
+
+    # Wait until the model has actually loaded.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,json; d=json.load(urllib.request.urlopen('http://localhost:8001/health')); assert d.get('status') == 'ok' and d.get('model_loaded') is True"
+      interval: 15s
+      timeout: 10s
+      retries: 40
+      start_period: 10m
+
+    restart: unless-stopped
+
+    networks:
+      - docspace-net
+
+
+  # -------------------------------------------------
+  # 2. Main DocSpace API - four Gunicorn workers
+  # -------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: docspace-api
+
+    # Reuse existing database, Supabase and JWT settings.
+    env_file:
+      - .env
+
+    environment:
+      # Connect to Redis using its Docker network alias.
+      REDIS_URL: redis://redis:6379/0
+
+      # Connect to the existing Qdrant container.
+      QDRANT_URL: http://docspace-qdrant:6333
+
+      # Connect to the dedicated embedding container.
+      EMBEDDING_SERVICE_URL: http://embedding:8001
+
+      # Keep the same API authentication key as the embedding service.
+      EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
+
+      # Ollama continues running on the Windows host.
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+
+    # Wait until BGE-M3 is ready before starting API workers.
+    depends_on:
+      embedding:
+        condition: service_healthy
+
+    # Expose the API to the Windows host.
+    ports:
+      - "8000:8000"
+
+    # Allow Docker containers to reach Ollama on Windows.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    restart: unless-stopped
+
+    networks:
+      - docspace-net
+
+
+# -------------------------------------------------
+# 3. Persistent model cache
+# -------------------------------------------------
+volumes:
+  bge_model_cache:
+
+
+# -------------------------------------------------
+# 4. Reuse the existing Docker network
+# -------------------------------------------------
+networks:
+  docspace-net:
+    external: true
+    name: docspace-net

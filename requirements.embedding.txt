@@ -1,0 +1,16 @@
+
+# FastAPI framework for the dedicated embedding service.
+fastapi
+
+# ASGI server. We will run exactly one process for BGE-M3.
+uvicorn[standard]
+
+# Application configuration from environment variables.
+pydantic-settings
+
+# Numerical operations and embedding vector validation.
+numpy
+
+# BGE-M3 model implementation.
+# This installs the required model dependencies, including PyTorch.
+FlagEmbedding

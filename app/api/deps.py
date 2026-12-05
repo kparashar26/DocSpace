@@ -1,12 +1,13 @@
 
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
-from app.core.security import decode_access_token, is_token_revoked
+from app.core.security import decode_access_token
+from app.services.token_revocation_service import TokenRevocationStoreError
 from app.db.session import get_db
 from app.models.user import User
 from app.models.permission import Permission
@@ -17,11 +18,13 @@ bearer_scheme = HTTPBearer()
 
 
 def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
     token = credentials.credentials
 
+    # Decode and validate the JWT signature and expiration.
     payload = decode_access_token(token)
 
     if not payload:
@@ -41,12 +44,24 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if is_token_revoked(token_id):
+    # Retrieve the shared Redis revocation service for this worker.
+    revocation_service = request.app.state.token_revocation_service
+
+    try:
+        # Check whether another worker has revoked this token.
+        if revocation_service.is_token_revoked(token_id):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has been revoked",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    except TokenRevocationStoreError as error:
+        # Fail closed: never authenticate without checking Redis.
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token has been revoked",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is temporarily unavailable",
+        ) from error
 
     try:
         user_uuid = UUID(user_id)

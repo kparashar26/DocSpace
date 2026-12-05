@@ -1,0 +1,35 @@
+
+# Use the same Python version as the main API.
+FROM python:3.13-slim
+
+# Keep Python logs visible in Docker.
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+# Store downloaded Hugging Face models in a persistent cache location.
+ENV HF_HOME=/root/.cache/huggingface
+
+# Set the application working directory.
+WORKDIR /app
+
+# Install system libraries required by PyTorch and numerical operations.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy the dedicated embedding dependencies.
+COPY requirements.embedding.txt .
+
+# Install BGE-M3 and its dependencies.
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.embedding.txt
+
+# Copy application source, including the embedding service.
+COPY app/ ./app/
+
+# The embedding service listens on port 8001 inside Docker.
+EXPOSE 8001
+
+# Start exactly one Uvicorn process.
+# Do not add multiple workers: this service must load only one BGE-M3 model.
+CMD ["uvicorn", "app.embedding_main:app", "--host", "0.0.0.0", "--port", "8001"]
