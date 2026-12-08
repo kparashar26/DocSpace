@@ -7,10 +7,14 @@ from redis import Redis
 from app.api.routes.auth import router as auth_router
 from app.api.routes.documents import router as documents_router
 from app.api.routes.chat import router as chat_router
+# Import the workspace management API.
+from app.api.routes.workspaces import router as workspaces_router
 
 from app.core.config import settings
 from app.services.token_revocation_service import TokenRevocationService
 from app.services.embedding_service import embedding_service
+
+
 
 
 @asynccontextmanager
@@ -76,6 +80,7 @@ app = FastAPI(
 app.include_router(auth_router)
 app.include_router(documents_router)
 app.include_router(chat_router)
+app.include_router(workspaces_router)
 
 
 @app.get("/health", tags=["Health"])
