@@ -1,3 +1,4 @@
+
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -26,6 +27,7 @@ from app.schemas.admin import (
     AdminActivityItem,
     AdminActivityResponse,
 )
+
 
 router = APIRouter(
     prefix="/admin",
@@ -409,14 +411,26 @@ def get_dashboard_activity(
     limit: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    """Build recent activity from existing records and timestamps."""
+    """
+    Return recent activity derived from existing database records.
+
+    Supported events:
+    - User registration
+    - Document upload
+    - Google Drive document import
+    - Workspace creation
+    - Conversation creation
+    - User chat message sent
+
+    This endpoint does not claim to provide a complete audit log.
+    """
 
     activities: list[AdminActivityItem] = []
 
-    # Recent user registrations.
+    # 1. Recent user registrations
     users = (
         db.query(User)
-        .order_by(User.created_at.desc())
+        .order_by(User.created_at.desc(), User.id.desc())
         .limit(limit)
         .all()
     )
@@ -434,20 +448,36 @@ def get_dashboard_activity(
             )
         )
 
-    # Recent document uploads.
+    # 2. Recent document additions
     documents = (
         db.query(Document, User)
         .join(User, Document.user_id == User.id)
-        .order_by(Document.created_at.desc())
+        .order_by(Document.created_at.desc(), Document.id.desc())
         .limit(limit)
         .all()
     )
 
     for document, user in documents:
+        source_type = getattr(
+            document.source_type,
+            "value",
+            document.source_type,
+        )
+
+        if source_type == "google_drive":
+            event_type = "document_imported"
+            description = (
+                f"{user.name} imported "
+                f"{document.filename} from Google Drive"
+            )
+        else:
+            event_type = "document_uploaded"
+            description = f"{user.name} uploaded {document.filename}"
+
         activities.append(
             AdminActivityItem(
-                event_type="document_uploaded",
-                description=f"{user.name} uploaded {document.filename}",
+                event_type=event_type,
+                description=description,
                 timestamp=document.created_at,
                 resource_id=document.id,
                 resource_name=document.filename,
@@ -456,11 +486,11 @@ def get_dashboard_activity(
             )
         )
 
-    # Recent workspace creation. The existing schema does not store
-    # a workspace creator, so no actor is attributed here.
+    # 3. Recent workspace creation
+    # The existing schema does not store the workspace creator.
     workspaces = (
         db.query(Workspace)
-        .order_by(Workspace.created_at.desc())
+        .order_by(Workspace.created_at.desc(), Workspace.id.desc())
         .limit(limit)
         .all()
     )
@@ -476,11 +506,14 @@ def get_dashboard_activity(
             )
         )
 
-    # Recent chat conversations.
+    # 4. Recent conversation creation
     conversations = (
         db.query(ChatConversation, User)
         .join(User, ChatConversation.user_id == User.id)
-        .order_by(ChatConversation.created_at.desc())
+        .order_by(
+            ChatConversation.created_at.desc(),
+            ChatConversation.id.desc(),
+        )
         .limit(limit)
         .all()
     )
@@ -491,7 +524,7 @@ def get_dashboard_activity(
         activities.append(
             AdminActivityItem(
                 event_type="conversation_created",
-                description=f"{user.name} created {title}",
+                description=f"{user.name} created conversation: {title}",
                 timestamp=conversation.created_at,
                 resource_id=conversation.id,
                 resource_name=title,
@@ -500,10 +533,48 @@ def get_dashboard_activity(
             )
         )
 
-    # Combine the independently queried event streams and return the
-    # newest events first.
+    # 5. Recent user chat messages
+    messages = (
+        db.query(ChatMessage, ChatConversation, User)
+        .join(
+            ChatConversation,
+            ChatMessage.conversation_id == ChatConversation.id,
+        )
+        .join(
+            User,
+            ChatConversation.user_id == User.id,
+        )
+        .filter(ChatMessage.role == "user")
+        .order_by(
+            ChatMessage.created_at.desc(),
+            ChatMessage.id.desc(),
+        )
+        .limit(limit)
+        .all()
+    )
+
+    for message, conversation, user in messages:
+        title = conversation.title or "Untitled conversation"
+
+        activities.append(
+            AdminActivityItem(
+                event_type="chat_message_sent",
+                description=f"{user.name} sent a message in {title}",
+                timestamp=message.created_at,
+                resource_id=message.id,
+                resource_name=title,
+                user_id=user.id,
+                user_name=user.name,
+            )
+        )
+
+    # 6. Merge all activity events and sort newest first.
+    # Resource ID provides deterministic ordering for equal timestamps.
     activities.sort(
-        key=lambda item: item.timestamp,
+        key=lambda item: (
+            item.timestamp,
+            str(item.resource_id),
+        ),
         reverse=True,
     )
 
