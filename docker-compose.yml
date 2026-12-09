@@ -8,6 +8,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.embedding
+      
 
     container_name: docspace-embedding
 
@@ -18,6 +19,10 @@ services:
     environment:
       # Internal authentication key shared with the API.
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
+    
+   # Expose the embedding API to Windows, locally only.
+    ports:
+      - "127.0.0.1:8001:8001"
 
     # Persist downloaded BGE-M3 model files.
     volumes:
@@ -104,3 +109,7 @@ networks:
   docspace-net:
     external: true
     name: docspace-net
+
+    
+
+    

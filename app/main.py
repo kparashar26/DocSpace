@@ -2,6 +2,9 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+# Handle cross-origin requests from the React frontend.
+from fastapi.middleware.cors import CORSMiddleware
+
 from redis import Redis
 
 from app.api.routes.auth import router as auth_router
@@ -9,6 +12,9 @@ from app.api.routes.documents import router as documents_router
 from app.api.routes.chat import router as chat_router
 # Import the workspace management API.
 from app.api.routes.workspaces import router as workspaces_router
+
+# Admin APIs for users, roles, permissions, and dashboard data.
+from app.api.routes.admin import router as admin_router
 
 from app.core.config import settings
 from app.services.token_revocation_service import TokenRevocationService
@@ -73,6 +79,24 @@ app = FastAPI(
     docs_url="/docs",
     redoc_url="/redoc",
     lifespan=lifespan,
+         
+)
+# Allow the local React frontend to communicate with this API.
+app.add_middleware(
+    CORSMiddleware,
+
+    # Explicit frontend origins are safer than allowing every origin.
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+
+    # Allow standard API operations.
+    allow_credentials=True,
+    allow_methods=["*"],
+
+    # Allow headers such as Authorization and Content-Type.
+    allow_headers=["*"],
 )
 
 
@@ -81,6 +105,7 @@ app.include_router(auth_router)
 app.include_router(documents_router)
 app.include_router(chat_router)
 app.include_router(workspaces_router)
+app.include_router(admin_router)
 
 
 @app.get("/health", tags=["Health"])
