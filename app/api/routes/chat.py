@@ -43,7 +43,12 @@ def get_user_conversation(
     conversation_id: UUID,
     user_id: UUID,
 ) -> ChatConversation:
-    # Only return conversations owned by the authenticated user.
+    """
+    Return a conversation only if it belongs to the current user.
+
+    Shared documents do not make conversations shared.
+    """
+
     conversation = (
         db.query(ChatConversation)
         .filter(
@@ -73,11 +78,10 @@ def build_message_response(
 ) -> MessageResponse:
     citations = []
 
-    # User messages do not have document citations.
     if message.role == "assistant":
 
         if retrieved_chunks is not None:
-            # Use the retrieval results for the immediate chat response.
+            # Use retrieval results for the immediate chat response.
             seen_chunk_ids = set()
 
             for chunk in retrieved_chunks:
@@ -99,7 +103,7 @@ def build_message_response(
                 )
 
         else:
-            # For older messages, reconstruct citations from PostgreSQL.
+            # Reconstruct citations for older saved messages.
             citation_rows = (
                 db.query(MessageCitation, DocumentChunk, Document)
                 .join(
@@ -110,7 +114,9 @@ def build_message_response(
                     Document,
                     DocumentChunk.document_id == Document.id,
                 )
-                .filter(MessageCitation.message_id == message.id)
+                .filter(
+                    MessageCitation.message_id == message.id
+                )
                 .all()
             )
 
@@ -123,12 +129,10 @@ def build_message_response(
                         chunk_index=chunk.chunk_index,
                         page_start=chunk.page_start,
                         page_end=chunk.page_end,
-                        # Retrieval scores are not stored in the database.
                         score=None,
                     )
                 )
 
-    # Convert the SQLAlchemy message into the API response schema.
     return MessageResponse(
         id=message.id,
         conversation_id=message.conversation_id,
@@ -140,7 +144,7 @@ def build_message_response(
 
 
 # --------------------------------------------------
-# 1. Create a conversation
+# 1. Create a private conversation
 # --------------------------------------------------
 
 @router.post(
@@ -151,19 +155,32 @@ def build_message_response(
 def create_conversation(
     payload: ConversationCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("chat.use")),
+    current_user: User = Depends(
+        require_permission("chat.use")
+    ),
 ):
-    # If a document is selected, verify that it belongs to this user.
-    if payload.document_id is not None:
-        document = db.get(Document, payload.document_id)
+    """
+    Create a private conversation for the authenticated user.
 
-        if document is None or document.user_id != current_user.id:
+    A selected document may belong to any uploader because the
+    document library is shared across authenticated users.
+    """
+
+    if payload.document_id is not None:
+        # Verify that the selected document exists.
+        # Do not check document.user_id here.
+        document = db.get(
+            Document,
+            payload.document_id,
+        )
+
+        if document is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Document not found.",
             )
 
-    # Create a conversation for the authenticated user.
+    # The conversation always belongs to the current user.
     conversation = ChatConversation(
         user_id=current_user.id,
         document_id=payload.document_id,
@@ -192,13 +209,20 @@ def create_conversation(
 )
 def list_conversations(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("chat.use")),
+    current_user: User = Depends(
+        require_permission("chat.use")
+    ),
 ):
-    # Never return conversations belonging to another user.
+    """Never return another user's private conversations."""
+
     conversations = (
         db.query(ChatConversation)
-        .filter(ChatConversation.user_id == current_user.id)
-        .order_by(ChatConversation.updated_at.desc())
+        .filter(
+            ChatConversation.user_id == current_user.id
+        )
+        .order_by(
+            ChatConversation.updated_at.desc()
+        )
         .all()
     )
 
@@ -216,9 +240,10 @@ def list_conversations(
 def get_conversation(
     conversation_id: UUID,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("chat.use")),
+    current_user: User = Depends(
+        require_permission("chat.use")
+    ),
 ):
-    # Verify ownership before returning conversation details.
     return get_user_conversation(
         db=db,
         conversation_id=conversation_id,
@@ -227,7 +252,7 @@ def get_conversation(
 
 
 # --------------------------------------------------
-# 4. Rename a conversation
+# 4. Rename a private conversation
 # --------------------------------------------------
 
 @router.patch(
@@ -238,7 +263,9 @@ def rename_conversation(
     conversation_id: UUID,
     payload: ConversationRename,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("chat.use")),
+    current_user: User = Depends(
+        require_permission("chat.use")
+    ),
 ):
     conversation = get_user_conversation(
         db=db,
@@ -246,7 +273,6 @@ def rename_conversation(
         user_id=current_user.id,
     )
 
-    # Reject titles containing only whitespace.
     title = payload.title.strip()
 
     if not title:
@@ -268,7 +294,7 @@ def rename_conversation(
 
 
 # --------------------------------------------------
-# 5. Delete a conversation
+# 5. Delete a private conversation
 # --------------------------------------------------
 
 @router.delete(
@@ -278,7 +304,9 @@ def rename_conversation(
 def delete_conversation(
     conversation_id: UUID,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("chat.use")),
+    current_user: User = Depends(
+        require_permission("chat.use")
+    ),
 ):
     conversation = get_user_conversation(
         db=db,
@@ -287,7 +315,7 @@ def delete_conversation(
     )
 
     try:
-        # Get all message IDs belonging to this conversation.
+        # Get message IDs belonging to this conversation only.
         message_ids = [
             message_id
             for (message_id,) in (
@@ -299,26 +327,32 @@ def delete_conversation(
             )
         ]
 
-        # Delete citations before deleting their referenced messages.
+        # Delete citations before their referenced messages.
         if message_ids:
             (
                 db.query(MessageCitation)
-                .filter(MessageCitation.message_id.in_(message_ids))
+                .filter(
+                    MessageCitation.message_id.in_(message_ids)
+                )
                 .delete(synchronize_session=False)
             )
 
-            # Delete the conversation's messages.
+            # Delete this conversation's messages.
             (
                 db.query(ChatMessage)
-                .filter(ChatMessage.id.in_(message_ids))
+                .filter(
+                    ChatMessage.id.in_(message_ids)
+                )
                 .delete(synchronize_session=False)
             )
 
-        # Finally delete the conversation itself.
+        # Finally delete the private conversation.
         db.delete(conversation)
         db.commit()
 
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return Response(
+            status_code=status.HTTP_204_NO_CONTENT
+        )
 
     except Exception:
         db.rollback()
@@ -326,7 +360,7 @@ def delete_conversation(
 
 
 # --------------------------------------------------
-# 6. Retrieve conversation message history
+# 6. Retrieve private conversation message history
 # --------------------------------------------------
 
 @router.get(
@@ -336,7 +370,9 @@ def delete_conversation(
 def get_message_history(
     conversation_id: UUID,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("chat.use")),
+    current_user: User = Depends(
+        require_permission("chat.use")
+    ),
 ):
     conversation = get_user_conversation(
         db=db,
@@ -344,15 +380,18 @@ def get_message_history(
         user_id=current_user.id,
     )
 
-    # Retrieve messages in chronological order.
     messages = (
         db.query(ChatMessage)
-        .filter(ChatMessage.conversation_id == conversation.id)
-        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        .filter(
+            ChatMessage.conversation_id == conversation.id
+        )
+        .order_by(
+            ChatMessage.created_at.asc(),
+            ChatMessage.id.asc(),
+        )
         .all()
     )
 
-    # Reconstruct saved citations for assistant messages.
     return [
         build_message_response(db, message)
         for message in messages
@@ -372,8 +411,11 @@ def send_message(
     conversation_id: UUID,
     payload: MessageRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_permission("chat.use")),
+    current_user: User = Depends(
+        require_permission("chat.use")
+    ),
 ):
+    # A user can only send messages in their own conversation.
     conversation = get_user_conversation(
         db=db,
         conversation_id=conversation_id,
@@ -381,7 +423,8 @@ def send_message(
     )
 
     try:
-        # Run retrieval, generate the answer, and save both messages.
+        # Retrieval searches the shared document library.
+        # Chat messages are still saved to this user's conversation.
         user_message, assistant_message, retrieved_chunks = (
             chat_service.send_message(
                 db=db,
@@ -393,7 +436,6 @@ def send_message(
             )
         )
 
-        # Return both messages and the sources used for this answer.
         return ChatResponse(
             user_message=build_message_response(
                 db,
@@ -419,7 +461,6 @@ def send_message(
         )
 
     except LLMError:
-        # Report an unavailable AI service without exposing internal details.
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The AI service is currently unavailable.",

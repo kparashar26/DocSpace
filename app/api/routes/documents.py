@@ -100,8 +100,7 @@ def serialize_document(document: Document) -> dict:
     """
     Convert a document database record into the frontend API format.
 
-    Keep this response structure consistent across upload, listing
-    and document-detail endpoints.
+    The response structure remains compatible with the existing frontend.
     """
 
     return {
@@ -121,6 +120,32 @@ def serialize_document(document: Document) -> dict:
     }
 
 
+def get_document(
+    db: Session,
+    document_id: UUID,
+) -> Document:
+    """
+    Retrieve any document in the shared library.
+
+    Document visibility is global for authenticated users.
+    Workspace assignment and uploader identity do not restrict reading.
+    """
+
+    document = db.scalar(
+        select(Document).where(
+            Document.id == document_id,
+        )
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    return document
+
+
 def get_owned_document(
     db: Session,
     document_id: UUID,
@@ -129,7 +154,7 @@ def get_owned_document(
     """
     Retrieve a document only when it belongs to the authenticated user.
 
-    Workspace assignment does not override document ownership.
+    This helper is deliberately reserved for deletion.
     """
 
     document = db.scalar(
@@ -142,7 +167,7 @@ def get_owned_document(
     if document is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
+            detail="Document not found or you cannot delete this document.",
         )
 
     return document
@@ -166,7 +191,6 @@ async def upload_document(
 ):
     """Upload and process a PDF, DOCX or TXT document."""
 
-    # Validate the original filename.
     if not file.filename:
         raise HTTPException(
             status_code=400,
@@ -192,7 +216,6 @@ async def upload_document(
             detail="Filename cannot exceed 255 characters.",
         )
 
-    # Validate the extension.
     extension = Path(filename).suffix.lower()
 
     if extension not in ALLOWED_MIME_TYPES:
@@ -216,11 +239,10 @@ async def upload_document(
             detail="Maximum upload size is 25 MB.",
         )
 
-    # Validate actual file content.
     validate_file_content(file_bytes, extension)
 
     try:
-        # Preserve the existing ingestion and indexing pipeline.
+        # The uploader remains the document owner in PostgreSQL.
         document = process_uploaded_document(
             db=db,
             current_user=current_user,
@@ -243,7 +265,7 @@ async def upload_document(
 
 
 # ---------------------------------------------------------------------
-# 2. List the authenticated user's documents
+# 2. List the shared document library
 # ---------------------------------------------------------------------
 
 @router.get(
@@ -269,41 +291,33 @@ def list_documents(
     workspace_id: UUID | None = None,
 ):
     """
-    List documents belonging to the authenticated user.
+    List documents in the globally shared library.
 
-    Supports:
-    - Pagination.
-    - Filename search.
-    - Processing-status filtering.
-    - Workspace filtering.
+    All authenticated users with documents.view can see documents
+    regardless of who uploaded them or which workspace they belong to.
 
-    Returns a plain array to match the existing frontend API contract.
+    Workspace is a classification/filter, not an access boundary.
     """
 
-    # Always restrict results to the authenticated user's documents.
-    statement = select(Document).where(
-        Document.user_id == current_user.id
-    )
+    # IMPORTANT:
+    # Do not filter by Document.user_id here.
+    statement = select(Document)
 
-    # Apply filename search when provided.
     if search and search.strip():
         statement = statement.where(
             Document.filename.ilike(f"%{search.strip()}%")
         )
 
-    # Filter by document processing status.
     if document_status:
         statement = statement.where(
             Document.status == document_status
         )
 
-    # Filter by workspace when requested.
     if workspace_id is not None:
         statement = statement.where(
             Document.workspace_id == workspace_id
         )
 
-    # Return newest documents first.
     statement = (
         statement
         .order_by(
@@ -323,7 +337,7 @@ def list_documents(
 
 
 # ---------------------------------------------------------------------
-# 3. Get document details
+# 3. Get details of any shared document
 # ---------------------------------------------------------------------
 
 @router.get(
@@ -337,19 +351,18 @@ def get_document_details(
         require_permission("documents.view")
     ),
 ):
-    """Get details of one document owned by the authenticated user."""
+    """Get details of any document in the shared library."""
 
-    document = get_owned_document(
+    document = get_document(
         db=db,
         document_id=document_id,
-        user_id=current_user.id,
     )
 
     return serialize_document(document)
 
 
 # ---------------------------------------------------------------------
-# 4. Download the original document
+# 4. Download any shared document
 # ---------------------------------------------------------------------
 
 @router.get(
@@ -362,12 +375,15 @@ def download_document(
         require_permission("documents.view")
     ),
 ):
-    """Download the original document from Supabase Storage."""
+    """
+    Download any document in the shared library.
 
-    document = get_owned_document(
+    Reading and downloading are global library permissions.
+    """
+
+    document = get_document(
         db=db,
         document_id=document_id,
-        user_id=current_user.id,
     )
 
     if not document.storage_key:
@@ -377,7 +393,6 @@ def download_document(
         )
 
     try:
-        # Retrieve the original file using its existing storage key.
         file_bytes = download_document_file(
             document.storage_key
         )
@@ -388,7 +403,6 @@ def download_document(
             detail="Unable to retrieve the original document.",
         ) from exc
 
-    # Safely encode the filename for the HTTP response header.
     safe_filename = quote(
         document.filename,
         safe="",
@@ -423,16 +437,18 @@ def delete_document(
     ),
 ):
     """
-    Delete an owned document and its associated external data.
+    Delete only a document uploaded by the authenticated user.
+
+    Shared visibility does not grant shared deletion rights.
 
     Cleanup order:
     1. Remove Qdrant vectors.
     2. Remove the original Supabase Storage file.
     3. Delete the PostgreSQL document record.
-
-    The existing database relationship cascades deletion to document chunks.
     """
 
+    # IMPORTANT:
+    # Deletion still checks ownership.
     document = get_owned_document(
         db=db,
         document_id=document_id,
