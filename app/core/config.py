@@ -25,22 +25,34 @@ class Settings(BaseSettings):
     QDRANT_API_KEY: str | None = None
     QDRANT_COLLECTION_NAME: str = "docspace_chunks"
 
-    # Ollama local LLM configuration.
+    # Supported providers: local, ollama_cloud, cloudflare.
+    LLM_PROVIDER: str = "local"
+
+    # Local Ollama configuration.
     OLLAMA_BASE_URL: str = "http://localhost:11434"
+
+    # Ollama Cloud configuration.
+    OLLAMA_CLOUD_BASE_URL: str = "https://ollama.com"
+    OLLAMA_API_KEY: str | None = None
+
+    # Ollama model configuration.
     OLLAMA_MODEL: str = "qwen3:4b"
     OLLAMA_TIMEOUT_SECONDS: int = 180
     OLLAMA_NUM_CTX: int = 8192
+
+    # Cloudflare Workers AI configuration.
+    CLOUDFLARE_ACCOUNT_ID: str | None = None
+    CLOUDFLARE_API_TOKEN: str | None = None
+    CLOUDFLARE_MODEL: str = "@cf/qwen/qwen3.8-27b"
+    CLOUDFLARE_TIMEOUT_SECONDS: int = 180
+    CLOUDFLARE_REASONING_EFFORT: str = "low"
+
+    # Shared generation temperature.
     OLLAMA_TEMPERATURE: float = 0.2
 
     # Dedicated BGE-M3 embedding service configuration.
-
-    # URL of the separate embedding service.
     EMBEDDING_SERVICE_URL: str = "http://127.0.0.1:8001"
-
-    # Shared secret used to authenticate embedding requests.
     EMBEDDING_SERVICE_API_KEY: str
-
-    # Maximum time allowed for embedding generation.
     EMBEDDING_SERVICE_TIMEOUT_SECONDS: int = 300
 
     # Load configuration from the project's .env file.

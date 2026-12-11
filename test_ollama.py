@@ -1,43 +1,41 @@
 
-# Test the existing DocSpace LLM service with the local Qwen3 model.
+"""
+Integration test for the currently configured DocSpace LLM provider.
 
-from app.services.llm_service import ollama_service, LLMError
+Run explicitly with:
+PowerShell:
+    $env:RUN_LLM_INTEGRATION_TEST="1"
+    python -m pytest tests/test_ollama.py -v
+
+The test is skipped during ordinary pytest runs to avoid making
+unexpected external API requests.
+"""
+
+import os
+
+import pytest
+
+from app.services.llm_service import ollama_service
 
 
-def test_ollama_connection():
-    """Verify that DocSpace can send a prompt to Ollama and receive a response."""
+@pytest.mark.skipif(
+    os.getenv("RUN_LLM_INTEGRATION_TEST") != "1",
+    reason="Set RUN_LLM_INTEGRATION_TEST=1 to call the configured LLM.",
+)
+def test_configured_llm_connection():
+    """Verify that the configured LLM provider returns a response."""
 
-    system_prompt = (
-        "You are DocSpace, an AI assistant that answers clearly and accurately."
+    response = ollama_service.generate_response(
+        system_prompt="You are a helpful assistant.",
+        user_prompt=(
+            "Reply with exactly this sentence: "
+            "DocSpace LLM connection successful."
+        ),
+        num_predict=100,
     )
 
-    user_prompt = (
-        "Reply with exactly this sentence: "
-        "DocSpace Ollama connection successful."
-    )
+    assert isinstance(response, str)
+    assert response.strip()
 
-    try:
-        # Send the prompt through our existing LLM service.
-        response = ollama_service.generate_response(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-        )
-
-        # Display the response returned by Qwen3.
-        print("\nQWEN3 RESPONSE:")
-        print(response)
-
-        # Confirm that the model returned a non-empty response.
-        assert response and response.strip(), "Qwen3 returned an empty response."
-
-        print("\nOLLAMA INTEGRATION TEST PASSED.")
-
-    except LLMError as error:
-        # Display errors raised by our existing LLM service.
-        print("\nOLLAMA INTEGRATION TEST FAILED:")
-        print(error)
-        raise
-
-
-if __name__ == "__main__":
-    test_ollama_connection()
+    print(f"\nConfigured provider: {ollama_service.provider}")
+    print(f"LLM response: {response}")

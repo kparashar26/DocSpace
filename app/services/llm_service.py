@@ -1,4 +1,16 @@
 
+"""
+LLM service for DocSpace.
+
+Supported providers:
+- local: Local Ollama server
+- ollama_cloud: Ollama Cloud API
+- cloudflare: Cloudflare Workers AI OpenAI-compatible API
+
+The class name and singleton name are preserved for compatibility
+with existing imports throughout the DocSpace backend.
+"""
+
 import logging
 
 import httpx
@@ -6,40 +18,108 @@ import httpx
 from app.core.config import settings
 
 
-# Create a logger for diagnosing LLM communication problems.
 logger = logging.getLogger(__name__)
 
 
-class LLMError(Exception):
-    """Raised when the local LLM cannot generate a response."""
+class LLMError(RuntimeError):
+    """Exception raised when the configured LLM provider fails."""
 
 
 class OllamaService:
-    """
-    Communicate with the locally running Ollama server.
+    """Shared LLM client used by DocSpace chat services."""
 
-    Ollama handles model execution.
-    This service handles HTTP communication and response validation.
-    """
+    def __init__(self) -> None:
+        self.provider = settings.LLM_PROVIDER.strip().lower()
 
-    def __init__(self):
-        # Load the Ollama connection and model configuration.
-        self.base_url = settings.OLLAMA_BASE_URL.rstrip("/")
+        supported_providers = {
+            "local",
+            "ollama_cloud",
+            "cloudflare",
+        }
+
+        if self.provider not in supported_providers:
+            raise ValueError(
+                f"Unsupported LLM_PROVIDER '{self.provider}'. "
+                f"Choose one of: {', '.join(sorted(supported_providers))}."
+            )
+
         self.model = settings.OLLAMA_MODEL
-        self.timeout = settings.OLLAMA_TIMEOUT_SECONDS
+        self.base_url = settings.OLLAMA_BASE_URL.rstrip("/")
+        self.api_key = settings.OLLAMA_API_KEY
 
-    def generate_response(
+        if self.provider == "cloudflare":
+            self.timeout = settings.CLOUDFLARE_TIMEOUT_SECONDS
+            self.model = settings.CLOUDFLARE_MODEL
+
+            if not settings.CLOUDFLARE_ACCOUNT_ID:
+                raise ValueError(
+                    "CLOUDFLARE_ACCOUNT_ID is required when "
+                    "LLM_PROVIDER=cloudflare."
+                )
+
+            if not settings.CLOUDFLARE_API_TOKEN:
+                raise ValueError(
+                    "CLOUDFLARE_API_TOKEN is required when "
+                    "LLM_PROVIDER=cloudflare."
+                )
+
+            self.base_url = (
+                "https://api.cloudflare.com/client/v4/accounts/"
+                f"{settings.CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+            )
+
+        else:
+            self.timeout = settings.OLLAMA_TIMEOUT_SECONDS
+
+            if self.provider == "ollama_cloud":
+                self.base_url = settings.OLLAMA_CLOUD_BASE_URL.rstrip("/")
+
+        self.client = httpx.Client(
+            timeout=httpx.Timeout(self.timeout),
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=10,
+            ),
+        )
+
+        logger.info(
+            "LLM service initialized. Provider=%s, Model=%s",
+            self.provider,
+            self.model,
+        )
+
+    def _effective_token_limit(
+        self,
+        num_predict: int | None,
+    ) -> int:
+        """Return a safe generation-token limit."""
+
+        requested_limit = (
+            num_predict if num_predict is not None else 700
+        )
+
+        return max(64, min(int(requested_limit), 4096))
+
+    def _generate_ollama(
         self,
         system_prompt: str,
         user_prompt: str,
+        token_limit: int,
     ) -> str:
-        """Generate a response using the configured Ollama model."""
+        """Generate a response using local Ollama or Ollama Cloud."""
 
-        # Validate prompts before sending the request.
-        if not system_prompt.strip() or not user_prompt.strip():
-            raise ValueError("LLM prompts cannot be empty.")
+        headers = {
+            "Content-Type": "application/json",
+        }
 
-        # Prepare the Ollama chat API request.
+        if self.provider == "ollama_cloud":
+            if not self.api_key:
+                raise LLMError(
+                    "OLLAMA_API_KEY is required for Ollama Cloud."
+                )
+
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
         payload = {
             "model": self.model,
             "messages": [
@@ -52,83 +132,223 @@ class OllamaService:
                     "content": user_prompt,
                 },
             ],
-
-            # Disable Qwen3 thinking mode to avoid unnecessary reasoning output.
             "think": False,
-
-            # Return the complete response instead of streaming tokens.
             "stream": False,
-
-            # Configure generation behaviour.
             "options": {
                 "temperature": settings.OLLAMA_TEMPERATURE,
-
-                # Keep the configured context window.
-                "num_ctx": settings.OLLAMA_NUM_CTX,
-
-                # Limit answer length to reduce CPU generation time.
-                "num_predict": 256,
+                "num_predict": token_limit,
             },
         }
 
+        if self.provider == "local":
+            payload["options"]["num_ctx"] = settings.OLLAMA_NUM_CTX
+
+        response = self.client.post(
+            f"{self.base_url}/api/chat",
+            headers=headers,
+            json=payload,
+        )
+
+        self._raise_for_status(response)
+
+        result = response.json()
+        content = result.get("message", {}).get("content")
+
+        if not isinstance(content, str) or not content.strip():
+            raise LLMError(
+                "Ollama returned an empty or invalid response."
+            )
+
+        return content.strip()
+
+    def _generate_cloudflare(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        token_limit: int,
+    ) -> str:
+        """Generate a response using Cloudflare Workers AI."""
+
+        headers = {
+            "Authorization": f"Bearer {settings.CLOUDFLARE_API_TOKEN}",
+            "Content-Type": "application/json",
+        }
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": system_prompt,
+                },
+                {
+                    "role": "user",
+                    "content": user_prompt,
+                },
+            ],
+            "temperature": settings.OLLAMA_TEMPERATURE,
+            "max_completion_tokens": token_limit,
+            "reasoning_effort": settings.CLOUDFLARE_REASONING_EFFORT,
+            "stream": False,
+        }
+
+        response = self.client.post(
+            f"{self.base_url}/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+
+        self._raise_for_status(response)
+
+        result = response.json()
+        choices = result.get("choices", [])
+
+        if not choices:
+            raise LLMError(
+                "Cloudflare returned no completion choices."
+            )
+
+        message = choices[0].get("message", {})
+        content = message.get("content")
+
+        if not isinstance(content, str) or not content.strip():
+            raise LLMError(
+                "Cloudflare returned an empty or invalid response."
+            )
+
+        return content.strip()
+
+    @staticmethod
+    def _raise_for_status(
+        response: httpx.Response,
+    ) -> None:
+        """Raise provider-neutral errors and log safe diagnostics."""
+
         try:
-            # Send the request to the local Ollama server.
-            with httpx.Client(timeout=self.timeout) as client:
-                response = client.post(
-                    f"{self.base_url}/api/chat",
-                    json=payload,
+            response.raise_for_status()
+
+        except httpx.HTTPStatusError as exc:
+            status_code = response.status_code
+
+            try:
+                error_body = response.text[:2000]
+            except Exception:
+                error_body = "<Unable to read provider response body>"
+
+            logger.error(
+                "LLM provider HTTP error: status=%s, response=%s",
+                status_code,
+                error_body,
+            )
+
+            if status_code in (401, 403):
+                message = (
+                    "LLM authentication failed. Check the configured "
+                    "provider credentials and permissions."
+                )
+            elif status_code == 402:
+                message = (
+                    "The LLM provider rejected the request because of "
+                    "an account, usage, or billing restriction."
+                )
+            elif status_code == 404:
+                message = (
+                    "The configured LLM endpoint or model was not found. "
+                    "Check the provider URL and model name."
+                )
+            elif status_code == 429:
+                message = (
+                    "The LLM provider rate limit or capacity limit was "
+                    "reached. Wait briefly and try again."
+                )
+            elif status_code >= 500:
+                message = (
+                    "The LLM provider is temporarily unavailable."
+                )
+            else:
+                message = (
+                    f"The LLM provider returned HTTP {status_code}."
                 )
 
-                # Raise an error if Ollama returns an unsuccessful status.
-                response.raise_for_status()
+            raise LLMError(message) from exc
 
-                result = response.json()
+    def generate_response(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        num_predict: int | None = None,
+    ) -> str:
+        """
+        Generate an LLM response.
 
-            # Extract the assistant's generated response.
-            message = result.get("message", {})
-            answer = message.get("content")
+        num_predict is optional for backward compatibility.
+        Explicit token limits support document-wide chat,
+        extraction, and prompt-compression operations.
+        """
 
-            # Validate the generated answer.
-            if not isinstance(answer, str) or not answer.strip():
-                raise LLMError(
-                    "Ollama returned an empty or invalid response."
+        token_limit = self._effective_token_limit(num_predict)
+
+        try:
+            if self.provider == "cloudflare":
+                return self._generate_cloudflare(
+                    system_prompt,
+                    user_prompt,
+                    token_limit,
                 )
 
-            # Return the cleaned answer.
-            return answer.strip()
+            return self._generate_ollama(
+                system_prompt,
+                user_prompt,
+                token_limit,
+            )
 
-        except LLMError:
+        except LLMError as exc:
+            logger.error(
+                "LLM generation failed. Provider=%s, Model=%s, Error=%s",
+                self.provider,
+                self.model,
+                str(exc),
+            )
             raise
 
         except httpx.TimeoutException as exc:
-            logger.exception("Ollama request timed out.")
+            logger.error(
+                "LLM request timed out. Provider=%s, Timeout=%s seconds",
+                self.provider,
+                self.timeout,
+            )
 
             raise LLMError(
-                "The language model took too long to respond."
+                "The LLM request timed out. Please try again."
             ) from exc
 
-        except httpx.HTTPStatusError as exc:
-            logger.exception("Ollama returned an HTTP error.")
+        except httpx.RequestError as exc:
+            logger.error(
+                "Could not connect to LLM provider. Provider=%s, Error=%s",
+                self.provider,
+                str(exc),
+            )
 
             raise LLMError(
-                "Ollama could not process the generation request. "
-                "Check that the configured model is available."
-            ) from exc
-
-        except httpx.HTTPError as exc:
-            logger.exception("Could not connect to Ollama.")
-
-            raise LLMError(
-                "Could not connect to the Ollama server."
+                "Could not connect to the configured LLM provider. "
+                "Check the network and provider configuration."
             ) from exc
 
         except (ValueError, KeyError, TypeError) as exc:
-            logger.exception("Invalid Ollama response.")
+            logger.exception(
+                "Invalid response received from LLM provider. Provider=%s",
+                self.provider,
+            )
 
             raise LLMError(
-                "Ollama returned an invalid response."
+                "The LLM provider returned an invalid response."
             ) from exc
 
+    def close(self) -> None:
+        """Close the reusable HTTP connection pool during app shutdown."""
 
-# Create one reusable Ollama service instance.
+        self.client.close()
+
+
+# Preserve the existing singleton used by app.main and chat_service.
 ollama_service = OllamaService()

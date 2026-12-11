@@ -1,4 +1,3 @@
-
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -49,7 +48,8 @@ class MessageRequest(BaseModel):
     # None means search all accessible documents.
     workspace_id: UUID | None = None
 
-    # Number of relevant document chunks to retrieve.
+    # Number of relevant chunks for normal hybrid retrieval.
+    # Document-wide questions automatically retrieve all matching chunks.
     limit: int = Field(default=5, ge=1, le=20)
 
 

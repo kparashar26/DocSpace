@@ -2,7 +2,6 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-# Handle cross-origin requests from the React frontend.
 from fastapi.middleware.cors import CORSMiddleware
 
 from redis import Redis
@@ -10,17 +9,13 @@ from redis import Redis
 from app.api.routes.auth import router as auth_router
 from app.api.routes.documents import router as documents_router
 from app.api.routes.chat import router as chat_router
-# Import the workspace management API.
 from app.api.routes.workspaces import router as workspaces_router
-
-# Admin APIs for users, roles, permissions, and dashboard data.
 from app.api.routes.admin import router as admin_router
 
 from app.core.config import settings
 from app.services.token_revocation_service import TokenRevocationService
 from app.services.embedding_service import embedding_service
-
-
+from app.services.llm_service import ollama_service
 
 
 @asynccontextmanager
@@ -28,10 +23,11 @@ async def lifespan(app: FastAPI):
     """
     Manage shared service connections during the API lifecycle.
 
-    Each API worker creates its own Redis connection and HTTP client.
+    Each API worker creates its own Redis connection and HTTP clients.
 
-    All API workers communicate with the same Redis server and
-    the same dedicated BGE-M3 embedding service.
+    All API workers communicate with the same Redis server,
+    the same dedicated BGE-M3 embedding service, and the configured
+    local or cloud LLM provider.
     """
 
     # Create a Redis client using the configured connection URL.
@@ -54,13 +50,15 @@ async def lifespan(app: FastAPI):
         )
 
         # Verify that the separate BGE-M3 embedding service is ready.
-        # This also confirms that its model has already been loaded.
         embedding_service.health_check()
 
-        # Start accepting API requests after both dependencies are ready.
+        # Start accepting API requests after dependencies are ready.
         yield
 
     finally:
+        # Close the LLM HTTP client for this API worker.
+        ollama_service.close()
+
         # Close the embedding service HTTP client for this API worker.
         embedding_service.close()
 
@@ -79,8 +77,9 @@ app = FastAPI(
     docs_url="/docs",
     redoc_url="/redoc",
     lifespan=lifespan,
-         
 )
+
+
 # Allow the local React frontend to communicate with this API.
 app.add_middleware(
     CORSMiddleware,
