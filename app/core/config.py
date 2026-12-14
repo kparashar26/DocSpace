@@ -15,6 +15,10 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
     REDIS_KEY_PREFIX: str = "docspace:revoked"
 
+    # CloudAMQP broker for Celery background jobs.
+    CELERY_BROKER_URL: str | None = None
+    CELERY_RESULT_BACKEND: str | None = None
+
     # Supabase private document storage.
     SUPABASE_URL: str
     SUPABASE_SECRET_KEY: str

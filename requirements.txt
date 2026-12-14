@@ -1,3 +1,4 @@
+
 fastapi
 uvicorn[standard]
 sqlalchemy
@@ -18,4 +19,4 @@ pytesseract
 supabase
 qdrant-client
 redis>=5.0,<7.0
-httpx
+celery>=5.4,<6.0

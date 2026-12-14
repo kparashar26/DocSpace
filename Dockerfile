@@ -9,32 +9,31 @@ ENV PYTHONUNBUFFERED=1
 # Set the application working directory.
 WORKDIR /app
 
-# Install Tesseract because DocSpace uses OCR for embedded images
-# inside supported PDF and DOCX documents.
+# Install Tesseract because document processing uses OCR.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy dependency definitions first to improve Docker build caching.
+# Copy dependency definitions first for Docker layer caching.
 COPY requirements.txt .
 
-# Install the existing API dependencies.
+# Install API, Celery and document-processing dependencies.
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# Install Gunicorn and its Uvicorn worker separately.
+# Install Gunicorn and its Uvicorn worker for the API container.
 RUN pip install --no-cache-dir gunicorn uvicorn-worker
 
-# Copy the application source code.
+# Copy the complete application, including the Celery worker.
 COPY app/ ./app/
 
-# Gunicorn configuration will be created separately.
+# Copy Gunicorn configuration for the API container.
 COPY gunicorn.conf.py .
 
-# Expose the FastAPI application port.
+# API port. The worker does not expose an HTTP port.
 EXPOSE 8000
 
-# Start the API using Gunicorn.
-# The worker count and worker class will be configured in gunicorn.conf.py.
+# Default command starts the API.
+# Docker Compose overrides this command for the worker container.
 CMD ["gunicorn", "app.main:app", "--config", "gunicorn.conf.py"]

@@ -24,7 +24,8 @@ from app.api.deps import require_permission
 from app.db.session import get_db
 from app.models.document import Document
 from app.models.user import User
-from app.services.document_service import process_uploaded_document
+from app.services.document_service import create_uploaded_document
+from app.worker.tasks import process_document_task
 from app.services.storage_service import (
     StorageError,
     delete_document_file,
@@ -177,9 +178,10 @@ def get_owned_document(
 # 1. Upload a document
 # ---------------------------------------------------------------------
 
+
 @router.post(
     "/upload",
-    status_code=status.HTTP_201_CREATED,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def upload_document(
     file: UploadFile = File(...),
@@ -189,13 +191,118 @@ async def upload_document(
         require_permission("documents.upload")
     ),
 ):
-    """Upload and process a PDF, DOCX or TXT document."""
+    """Upload a document and queue its processing."""
 
     if not file.filename:
         raise HTTPException(
             status_code=400,
             detail="A filename is required.",
         )
+
+    # Remove directory components to prevent path traversal.
+    filename = (
+        file.filename.replace("\\", "/")
+        .split("/")[-1]
+        .strip()
+    )
+
+    if not filename or filename in {".", ".."}:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid filename.",
+        )
+
+    if len(filename) > 255:
+        raise HTTPException(
+            status_code=400,
+            detail="Filename cannot exceed 255 characters.",
+        )
+
+    extension = Path(filename).suffix.lower()
+
+    if extension not in ALLOWED_MIME_TYPES:
+        raise HTTPException(
+            status_code=415,
+            detail="Only PDF, DOCX and TXT files are supported.",
+        )
+
+    # Read one byte beyond the limit to detect oversized files.
+    file_bytes = await file.read(MAX_FILE_SIZE + 1)
+
+    if not file_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file is empty.",
+        )
+
+    if len(file_bytes) > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail="Maximum upload size is 25 MB.",
+        )
+
+    validate_file_content(file_bytes, extension)
+
+    # The broker must be configured before accepting background jobs.
+    from app.core.config import settings
+
+    if not settings.CELERY_BROKER_URL:
+        raise HTTPException(
+            status_code=503,
+            detail="Document processing queue is not configured.",
+        )
+
+    try:
+        # Save the original file and create a pending database record.
+        document = create_uploaded_document(
+            db=db,
+            current_user=current_user,
+            file_bytes=file_bytes,
+            filename=filename,
+            mime_type=ALLOWED_MIME_TYPES[extension],
+            workspace_id=workspace_id,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+
+    # Publish only the document UUID to CloudAMQP.
+    try:
+        process_document_task.apply_async(
+            args=[str(document.id)],
+        )
+
+    except Exception as exc:
+        # Keep the database record and original file for diagnosis
+        # or future recovery if publishing to the broker fails.
+        db.rollback()
+
+        failed_document = db.get(
+            Document,
+            document.id,
+        )
+
+        if failed_document is not None:
+            failed_document.status = "failed"
+            db.commit()
+            db.refresh(failed_document)
+
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Document was uploaded, but its processing job "
+                "could not be queued. Please contact an administrator."
+            ),
+        ) from exc
+
+    return {
+        "message": "Document uploaded. Processing has been queued.",
+        "document": serialize_document(document),
+    }
+
 
     # Remove directory components to prevent path traversal.
     filename = (

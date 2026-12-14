@@ -4,8 +4,10 @@ from pathlib import Path
 from uuid import UUID
 
 import pymupdf
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
+from app.db.session import SessionLocal
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.workspace import Workspace
@@ -18,16 +20,16 @@ from app.services.document_processing_service import (
 from app.services.storage_service import (
     save_document_file,
     delete_document_file,
+    download_document_file,
 )
 from app.services.embedding_service import embedding_service
 from app.services.qdrant_service import qdrant_service
 
 
-# Configure logging for document ingestion and indexing.
 logger = logging.getLogger(__name__)
 
 
-def process_uploaded_document(
+def create_uploaded_document(
     db: Session,
     current_user: User,
     file_bytes: bytes,
@@ -36,31 +38,26 @@ def process_uploaded_document(
     workspace_id: UUID | None = None,
 ) -> Document:
     """
-    Upload, process, embed and index a document.
+    Store the original file and create a pending PostgreSQL record.
 
-    PostgreSQL stores the original extracted chunks.
-    Supabase Storage stores the original document.
-    Qdrant stores dense and sparse vectors with searchable metadata.
+    Document processing is intentionally not performed here.
+    Celery will process the document asynchronously.
     """
 
-    # Verify the selected workspace before uploading the document.
     if workspace_id is not None:
         workspace = db.get(Workspace, workspace_id)
 
         if workspace is None:
             raise ValueError("Selected workspace does not exist.")
 
-    # Determine the document extension.
     extension = Path(filename).suffix.lower()
 
-    # Upload the original file to private Supabase Storage.
     storage_key = save_document_file(
         file_bytes=file_bytes,
         extension=extension,
         mime_type=mime_type,
     )
 
-    # Create the initial document record in PostgreSQL.
     document = Document(
         user_id=current_user.id,
         workspace_id=workspace_id,
@@ -70,20 +67,19 @@ def process_uploaded_document(
         storage_key=storage_key,
         mime_type=mime_type,
         file_size_bytes=len(file_bytes),
-        status="processing",
+        status="pending",
     )
 
     try:
-        # Save the document record and obtain its database-generated ID.
         db.add(document)
         db.commit()
         db.refresh(document)
 
+        return document
+
     except Exception:
-        # Roll back the database transaction if document creation fails.
         db.rollback()
 
-        # Remove the uploaded file because its database record was not created.
         try:
             delete_document_file(storage_key)
         except Exception:
@@ -95,30 +91,110 @@ def process_uploaded_document(
 
         raise
 
-    # Track whether Qdrant indexing was attempted.
+
+def process_document_by_id(document_id: UUID) -> Document:
+    """
+    Open a worker-owned database session and process one document.
+
+    The task receives only a document UUID, never the file bytes.
+    """
+
+    with SessionLocal() as db:
+        document = db.get(Document, document_id)
+
+        if document is None:
+            raise ValueError(
+                f"Document {document_id} does not exist."
+            )
+
+        # Avoid processing a document that is already complete.
+        if document.status == "ready":
+            logger.info(
+                "Document %s is already ready.",
+                document_id,
+            )
+            return document
+
+        if not document.storage_key:
+            raise ValueError(
+                "Document does not have an original storage file."
+            )
+
+        # Download the original file from private Supabase Storage.
+        file_bytes = download_document_file(
+            document.storage_key
+        )
+
+        # Mark processing before beginning extraction and indexing.
+        document.status = "processing"
+        db.commit()
+
+        return _process_document_content(
+            db=db,
+            document=document,
+            file_bytes=file_bytes,
+        )
+
+
+def _process_document_content(
+    db: Session,
+    document: Document,
+    file_bytes: bytes,
+) -> Document:
+    """
+    Extract, chunk, embed and index an existing document.
+
+    PostgreSQL stores the extracted chunks.
+    Supabase Storage retains the original document.
+    Qdrant stores the dense and sparse vectors.
+    """
+
+    extension = Path(document.filename).suffix.lower()
     qdrant_upsert_attempted = False
 
     try:
-        # Extract text and page information from the uploaded document.
-        segments = extract_document(file_bytes, filename)
+        # Ensure that retrying a task cannot leave duplicate chunks.
+        qdrant_service.ensure_collection()
+
+        qdrant_service.delete_document_chunks(document.id)
+
+        db.execute(
+            delete(DocumentChunk).where(
+                DocumentChunk.document_id == document.id
+            )
+        )
+        db.commit()
+
+        # Extract document text and page information.
+        segments = extract_document(
+            file_bytes,
+            document.filename,
+        )
 
         if not segments:
-            raise ValueError("No readable text was found in the document.")
+            raise ValueError(
+                "No readable text was found in the document."
+            )
 
-        # Preserve the existing chunking implementation and configuration.
+        # Preserve the existing chunking configuration.
         chunks = chunk_extracted_segments(segments)
 
         if not chunks:
-            raise ValueError("Document processing did not produce any text chunks.")
+            raise ValueError(
+                "Document processing did not produce any text chunks."
+            )
 
-        # Determine the PDF page count when applicable.
+        # Determine the PDF page count where applicable.
         page_count = None
 
         if extension == ".pdf":
-            with pymupdf.open(stream=file_bytes, filetype="pdf") as pdf:
+            with pymupdf.open(
+                stream=file_bytes,
+                filetype="pdf",
+            ) as pdf:
                 page_count = pdf.page_count
 
-        # Create PostgreSQL chunk records using the existing schema.
+        # Save extracted chunks in PostgreSQL.
         database_chunks = [
             DocumentChunk(
                 document_id=document.id,
@@ -130,12 +206,11 @@ def process_uploaded_document(
             for chunk in chunks
         ]
 
-        # Save the original extracted text before generating embeddings.
         db.add_all(database_chunks)
         document.page_count = page_count
         db.commit()
 
-        # Refresh records to obtain their database-generated UUIDs.
+        # Refresh records to obtain database-generated UUIDs.
         db.refresh(document)
 
         for database_chunk in database_chunks:
@@ -147,30 +222,28 @@ def process_uploaded_document(
             document.id,
         )
 
-        # Extract the text that will be embedded by BGE-M3.
+        # Generate dense and sparse BGE-M3 embeddings.
         chunk_texts = [
             database_chunk.content
             for database_chunk in database_chunks
         ]
 
-        # Generate dense and sparse embeddings together.
         embeddings = embedding_service.embed_documents_with_sparse(
             chunk_texts
         )
 
-        # Ensure each chunk has exactly one dense and sparse representation.
         if len(embeddings) != len(database_chunks):
             raise RuntimeError(
                 "Embedding count does not match document chunk count."
             )
 
-        # Ensure the Qdrant collection supports both vector types.
-        qdrant_service.ensure_collection()
-
+        # Prepare hybrid vector records for Qdrant.
         qdrant_chunks = []
 
-        for database_chunk, embedding in zip(database_chunks, embeddings):
-            # Prepare metadata using existing PostgreSQL fields.
+        for database_chunk, embedding in zip(
+            database_chunks,
+            embeddings,
+        ):
             payload = {
                 "user_id": str(document.user_id),
                 "document_id": str(document.id),
@@ -182,11 +255,11 @@ def process_uploaded_document(
                 "text": database_chunk.content,
             }
 
-            # Include workspace metadata only when one is assigned.
             if document.workspace_id is not None:
-                payload["workspace_id"] = str(document.workspace_id)
+                payload["workspace_id"] = str(
+                    document.workspace_id
+                )
 
-            # Use the exact vector structure expected by QdrantService.
             qdrant_chunks.append(
                 {
                     "chunk_id": database_chunk.id,
@@ -196,10 +269,9 @@ def process_uploaded_document(
                 }
             )
 
-        # Mark the operation before sending points to Qdrant.
+        # Mark the attempt before sending points to Qdrant.
         qdrant_upsert_attempted = True
 
-        # Store both embeddings and the existing searchable payload.
         qdrant_service.upsert_chunks(qdrant_chunks)
 
         logger.info(
@@ -208,33 +280,39 @@ def process_uploaded_document(
             document.id,
         )
 
-        # Mark the document ready only after successful hybrid indexing.
+        # A document is ready only after successful indexing.
         document.status = "ready"
         db.commit()
         db.refresh(document)
 
-        logger.info("Document %s is ready.", document.id)
+        logger.info(
+            "Document %s is ready.",
+            document.id,
+        )
 
         return document
 
     except Exception as exc:
-        # Roll back any incomplete PostgreSQL transaction.
         db.rollback()
 
-        # Delete partially indexed Qdrant points if indexing was attempted.
+        # Remove partial Qdrant vectors after a failed indexing attempt.
         if qdrant_upsert_attempted:
             try:
-                qdrant_service.delete_document_chunks(document.id)
+                qdrant_service.delete_document_chunks(
+                    document.id
+                )
             except Exception:
                 logger.exception(
-                    "Could not clean up Qdrant points for document %s.",
+                    "Could not clean up Qdrant points for %s.",
                     document.id,
                 )
 
-        # Mark the document as failed while preserving its original file
-        # and PostgreSQL chunks for diagnosis or future reprocessing.
+        # Preserve the original document and storage file for retry.
         try:
-            failed_document = db.get(Document, document.id)
+            failed_document = db.get(
+                Document,
+                document.id,
+            )
 
             if failed_document is not None:
                 failed_document.status = "failed"
@@ -247,13 +325,11 @@ def process_uploaded_document(
                 document.id,
             )
 
-        # Preserve validation errors for the API's existing HTTP 422 handling.
         if isinstance(exc, ValueError):
             raise
 
-        # Log unexpected errors and return a controlled server error.
         logger.exception(
-            "Document processing or hybrid indexing failed for %s.",
+            "Document processing failed for %s.",
             document.id,
         )
 

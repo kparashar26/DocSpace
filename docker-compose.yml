@@ -8,27 +8,21 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.embedding
-      
 
     container_name: docspace-embedding
 
-    # Load the existing application secrets and settings.
     env_file:
       - .env
 
     environment:
-      # Internal authentication key shared with the API.
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
-    
-   # Expose the embedding API to Windows, locally only.
+
     ports:
       - "127.0.0.1:8001:8001"
 
-    # Persist downloaded BGE-M3 model files.
     volumes:
       - bge_model_cache:/root/.cache/huggingface
 
-    # Wait until the model has actually loaded.
     healthcheck:
       test:
         - CMD
@@ -56,36 +50,67 @@ services:
 
     container_name: docspace-api
 
-    # Reuse existing database, Supabase and JWT settings.
     env_file:
       - .env
 
     environment:
-      # Connect to Redis using its Docker network alias.
-      REDIS_URL: redis://redis:6379/0
-
-      # Connect to the existing Qdrant container.
+      REDIS_URL: redis://docspace-redis:6379/0
       QDRANT_URL: http://docspace-qdrant:6333
-
-      # Connect to the dedicated embedding container.
       EMBEDDING_SERVICE_URL: http://embedding:8001
-
-      # Keep the same API authentication key as the embedding service.
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
-
-      # Ollama continues running on the Windows host.
       OLLAMA_BASE_URL: http://host.docker.internal:11434
 
-    # Wait until BGE-M3 is ready before starting API workers.
     depends_on:
       embedding:
         condition: service_healthy
 
-    # Expose the API to the Windows host.
     ports:
       - "8000:8000"
 
-    # Allow Docker containers to reach Ollama on Windows.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    restart: unless-stopped
+
+    networks:
+      - docspace-net
+
+
+  # -------------------------------------------------
+  # 3. Dedicated Celery document-processing worker
+  # -------------------------------------------------
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: docspace-worker
+
+    env_file:
+      - .env
+
+    environment:
+      REDIS_URL: redis://docspace-redis:6379/0
+      QDRANT_URL: http://docspace-qdrant:6333
+      EMBEDDING_SERVICE_URL: http://embedding:8001
+      EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+
+    # Wait for BGE-M3 before processing document jobs.
+    depends_on:
+      embedding:
+        condition: service_healthy
+
+    # Run a dedicated Celery worker with one concurrent task.
+    command:
+      - celery
+      - -A
+      - app.worker.celery_app:celery_app
+      - worker
+      - --loglevel=INFO
+      - --concurrency=1
+      - --hostname=docspace-worker@%h
+
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -96,20 +121,16 @@ services:
 
 
 # -------------------------------------------------
-# 3. Persistent model cache
+# 4. Persistent BGE-M3 model cache
 # -------------------------------------------------
 volumes:
   bge_model_cache:
 
 
 # -------------------------------------------------
-# 4. Reuse the existing Docker network
+# 5. Reuse the existing Docker network
 # -------------------------------------------------
 networks:
   docspace-net:
     external: true
     name: docspace-net
-
-    
-
-    
