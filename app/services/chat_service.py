@@ -748,10 +748,16 @@ Answer clearly and cite supporting statements using the source numbers.
             )
 
         answer_parts = []
-        for token in tokens:
-            if token:
-                answer_parts.append(token)
-                yield "token", {"text": token}
+        try:
+            for token in tokens:
+                if token:
+                    answer_parts.append(token)
+                    yield "token", {"text": token}
+        finally:
+            # Closing the chat generator closes HTTPX's provider stream too.
+            close_stream = getattr(tokens, "close", None)
+            if callable(close_stream):
+                close_stream()
 
         answer = "".join(answer_parts).strip()
         if not answer:
@@ -847,9 +853,9 @@ topics, and return structured coverage notes without narration.
         notes = []
         for batch_index, batch in enumerate(document_batches, start=1):
             prompt = (
-                f"USER REQUEST:\\n{question}\\n"
-                f"DOCUMENT BATCH {batch_index} OF {len(document_batches)}:\\n"
-                f"{batch}\\nExtract distinct supported findings and preserve "
+                f"USER REQUEST:\n{question}\n"
+                f"DOCUMENT BATCH {batch_index} OF {len(document_batches)}:\n"
+                f"{batch}\nExtract distinct supported findings and preserve "
                 "all source references."
             )
             extracted = ollama_service.generate_response(
@@ -857,7 +863,7 @@ topics, and return structured coverage notes without narration.
                 user_prompt=prompt,
                 num_predict=self.EXTRACTION_NUM_PREDICT,
             )
-            notes.append(f"DOCUMENT COVERAGE BATCH {batch_index}:\\n{extracted}")
+            notes.append(f"DOCUMENT COVERAGE BATCH {batch_index}:\n{extracted}")
 
         notes = self._compress_coverage_notes(question, notes)
         return (
@@ -868,8 +874,8 @@ evidence. Preserve meaningful distinctions and cite only source numbers
 present in the notes. Do not invent facts or include internal reasoning.
 Return only the final answer.
 """,
-            f"USER QUESTION:\\n{question}\\n\\n"
-            f"DOCUMENT-DERIVED EVIDENCE:\\n{'\\n\\n'.join(notes)}\\n\\n"
+            f"USER QUESTION:\n{question}\n\n"
+            f"DOCUMENT-DERIVED EVIDENCE:\n{'\n\n'.join(notes)}\n\n"
             "Prepare one consolidated answer with source citations.",
         )
 
