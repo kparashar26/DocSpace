@@ -416,6 +416,9 @@ def stream_message(
 ):
     """Stream chat stages and answer tokens using Server-Sent Events."""
     get_user_conversation(db, conversation_id, current_user.id)
+    # Release the request-scoped SQLAlchemy session before the long stream.
+    # The chat service opens short-lived SessionLocal sessions for each DB phase.
+    db.close()
     if not payload.question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
