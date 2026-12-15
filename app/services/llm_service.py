@@ -456,6 +456,12 @@ class OllamaService:
                         "Cloudflare returned an invalid streaming response."
                     ) from exc
 
+                if item.get("error"):
+                    provider_error = item["error"]
+                    if isinstance(provider_error, dict):
+                        provider_error = provider_error.get("message", "Cloudflare stream failed.")
+                    raise LLMError(str(provider_error))
+
                 choices = item.get("choices") or []
                 if not choices:
                     continue
