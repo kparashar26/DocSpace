@@ -401,7 +401,7 @@ def get_message_history(
 
 
 # --------------------------------------------------
-# 8. Stream a question and its grounded AI response
+# 7. Stream a question and its grounded AI response
 # --------------------------------------------------
 
 @router.post(
@@ -459,7 +459,7 @@ def stream_message(
     )
 
 # --------------------------------------------------
-# 7. Send a question and receive an AI response
+# 8. Send a question and receive an AI response
 # --------------------------------------------------
 
 @router.post(
