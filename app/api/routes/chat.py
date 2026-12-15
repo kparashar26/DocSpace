@@ -1,7 +1,9 @@
 
+import json
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_permission
@@ -397,6 +399,61 @@ def get_message_history(
         for message in messages
     ]
 
+
+# --------------------------------------------------
+# 8. Stream a question and its grounded AI response
+# --------------------------------------------------
+
+@router.post(
+    "/conversations/{conversation_id}/messages/stream",
+    status_code=status.HTTP_200_OK,
+)
+def stream_message(
+    conversation_id: UUID,
+    payload: MessageRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("chat.use")),
+):
+    """Stream chat stages and answer tokens using Server-Sent Events."""
+    get_user_conversation(db, conversation_id, current_user.id)
+    if not payload.question.strip():
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+
+    def event_stream():
+        try:
+            for event_name, event_payload in chat_service.stream_message(
+                conversation_id=conversation_id,
+                user_id=current_user.id,
+                question=payload.question,
+                workspace_id=payload.workspace_id,
+                limit=payload.limit,
+            ):
+                data = json.dumps(event_payload, ensure_ascii=False, default=str)
+                yield f"event: {event_name}\ndata: {data}\n\n"
+        except PermissionError:
+            data = json.dumps({"detail": "You cannot access this conversation."})
+            yield f"event: error\ndata: {data}\n\n"
+        except ValueError as exc:
+            data = json.dumps({"detail": str(exc)})
+            yield f"event: error\ndata: {data}\n\n"
+        except LLMError:
+            data = json.dumps({"detail": "The AI service is currently unavailable. Please try again."})
+            yield f"event: error\ndata: {data}\n\n"
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Unexpected error while streaming chat response.")
+            data = json.dumps({"detail": "An unexpected error interrupted the AI response."})
+            yield f"event: error\ndata: {data}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 # --------------------------------------------------
 # 7. Send a question and receive an AI response
