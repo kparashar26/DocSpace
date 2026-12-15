@@ -603,5 +603,276 @@ source reference numbers. If the evidence is insufficient, say so.
             raise
 
 
+    def stream_message(
+        self,
+        conversation_id: UUID,
+        user_id: UUID,
+        question: str,
+        workspace_id: UUID | None = None,
+        limit: int = 5,
+    ):
+        """
+        Stream a chat turn as (event_name, JSON-ready payload) pairs.
+
+        Each database phase owns a short-lived session. The user message is
+        committed before retrieval/generation; the assistant and citations
+        are committed only after the provider finishes successfully.
+        """
+        from app.db.session import SessionLocal
+
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("Question cannot be empty.")
+
+        question = question.strip()
+
+        # Persist the question first so cancellation never loses user input.
+        with SessionLocal() as db:
+            conversation = (
+                db.query(ChatConversation)
+                .filter(
+                    ChatConversation.id == conversation_id,
+                    ChatConversation.user_id == user_id,
+                )
+                .first()
+            )
+            if conversation is None:
+                raise PermissionError("Conversation not found.")
+
+            document_id = conversation.document_id
+            user_message = ChatMessage(
+                conversation_id=conversation_id,
+                role="user",
+                content=question,
+            )
+            db.add(user_message)
+            conversation.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(user_message)
+
+            user_payload = {
+                "id": str(user_message.id),
+                "conversation_id": str(user_message.conversation_id),
+                "role": user_message.role,
+                "content": user_message.content,
+                "created_at": user_message.created_at.isoformat(),
+                "citations": [],
+            }
+
+        yield "start", {"user_message": user_payload}
+        yield "stage", {
+            "stage": "retrieving",
+            "message": "Searching your document library…",
+        }
+
+        document_wide = self._is_document_wide_question(question)
+        with SessionLocal() as db:
+            if document_wide:
+                retrieved_chunks = retrieval_service.retrieve_document_chunks(
+                    db=db,
+                    user_id=user_id,
+                    document_id=document_id,
+                    workspace_id=workspace_id,
+                )
+            else:
+                retrieved_chunks = retrieval_service.retrieve(
+                    db=db,
+                    question=question,
+                    user_id=user_id,
+                    document_id=document_id,
+                    workspace_id=workspace_id,
+                    limit=limit,
+                )
+
+        yield "stage", {
+            "stage": "sources",
+            "message": f"Found {len(retrieved_chunks)} relevant source chunks.",
+            "source_count": len(retrieved_chunks),
+        }
+
+        if not retrieved_chunks:
+            answer = (
+                "I couldn't find any ready document content in the "
+                "selected document scope to answer your question. "
+                "Please check that the document has finished processing."
+            )
+            tokens = (answer,)
+        elif document_wide:
+            yield "stage", {
+                "stage": "analyzing",
+                "message": (
+                    f"Analyzing all {len(retrieved_chunks)} document chunks. "
+                    "This may take a little longer…"
+                ),
+                "source_count": len(retrieved_chunks),
+            }
+            # Keep the existing complete-coverage extraction/compression
+            # workflow. Only the final user-facing answer is streamed.
+            final_answer_prompt = self._build_document_wide_final_prompts(
+                question,
+                retrieved_chunks,
+            )
+            yield "stage", {
+                "stage": "generating",
+                "message": "Writing the consolidated answer…",
+            }
+            tokens = ollama_service.stream_response(
+                system_prompt=final_answer_prompt[0],
+                user_prompt=final_answer_prompt[1],
+                num_predict=self.FINAL_DOCUMENT_NUM_PREDICT,
+            )
+        else:
+            system_prompt = """
+You are DocSpace, a professional AI assistant that answers questions
+using the user's document library. Answer only from the supplied context.
+Do not invent facts. Cite supporting sources as [1], [2], etc., and only
+use reference numbers present in the context. If evidence is insufficient,
+say so clearly. Return only the final answer.
+"""
+            user_prompt = f"""
+DOCUMENT CONTEXT:
+{self._build_source_context(retrieved_chunks)}
+
+USER QUESTION:
+{question}
+
+Answer clearly and cite supporting statements using the source numbers.
+"""
+            yield "stage", {
+                "stage": "generating",
+                "message": "Generating an answer from your sources…",
+            }
+            tokens = ollama_service.stream_response(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                num_predict=self.NORMAL_ANSWER_NUM_PREDICT,
+            )
+
+        answer_parts = []
+        for token in tokens:
+            if token:
+                answer_parts.append(token)
+                yield "token", {"text": token}
+
+        answer = "".join(answer_parts).strip()
+        if not answer:
+            raise RuntimeError("The AI provider returned an empty response.")
+
+        yield "stage", {
+            "stage": "finalizing",
+            "message": "Saving your answer and source citations…",
+        }
+
+        # Persist final answer and source links atomically.
+        with SessionLocal() as db:
+            conversation = (
+                db.query(ChatConversation)
+                .filter(
+                    ChatConversation.id == conversation_id,
+                    ChatConversation.user_id == user_id,
+                )
+                .first()
+            )
+            if conversation is None:
+                raise PermissionError("Conversation not found.")
+
+            assistant_message = ChatMessage(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=answer,
+            )
+            db.add(assistant_message)
+            db.flush()
+
+            seen_ids = set()
+            for chunk in retrieved_chunks:
+                if chunk.chunk_id in seen_ids:
+                    continue
+                seen_ids.add(chunk.chunk_id)
+                db.add(
+                    MessageCitation(
+                        message_id=assistant_message.id,
+                        chunk_id=chunk.chunk_id,
+                    )
+                )
+
+            conversation.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(assistant_message)
+
+            assistant_payload = {
+                "id": str(assistant_message.id),
+                "conversation_id": str(assistant_message.conversation_id),
+                "role": assistant_message.role,
+                "content": assistant_message.content,
+                "created_at": assistant_message.created_at.isoformat(),
+                "citations": [
+                    {
+                        "chunk_id": str(chunk.chunk_id),
+                        "document_id": str(chunk.document_id),
+                        "filename": chunk.filename,
+                        "chunk_index": chunk.chunk_index,
+                        "page_start": chunk.page_start,
+                        "page_end": chunk.page_end,
+                        "score": chunk.score,
+                    }
+                    for chunk in retrieved_chunks
+                    if chunk.chunk_id in seen_ids
+                ],
+            }
+
+        yield "complete", {
+            "user_message": user_payload,
+            "assistant_message": assistant_payload,
+        }
+
+    def _build_document_wide_final_prompts(
+        self,
+        question: str,
+        chunks: list[RetrievalResult],
+    ) -> tuple[str, str]:
+        """Run existing document coverage analysis and prepare final synthesis."""
+        document_batches = self._build_document_batches(chunks)
+        if not document_batches:
+            return (
+                "You are DocSpace. Explain that no readable content was found.",
+                question,
+            )
+
+        extraction_system_prompt = """
+You are DocSpace, a professional document analysis assistant.
+Extract concise evidence notes from the supplied excerpts. Use only
+provided information, preserve source references exactly, do not invent
+topics, and return structured coverage notes without narration.
+"""
+        notes = []
+        for batch_index, batch in enumerate(document_batches, start=1):
+            prompt = (
+                f"USER REQUEST:\\n{question}\\n"
+                f"DOCUMENT BATCH {batch_index} OF {len(document_batches)}:\\n"
+                f"{batch}\\nExtract distinct supported findings and preserve "
+                "all source references."
+            )
+            extracted = ollama_service.generate_response(
+                system_prompt=extraction_system_prompt,
+                user_prompt=prompt,
+                num_predict=self.EXTRACTION_NUM_PREDICT,
+            )
+            notes.append(f"DOCUMENT COVERAGE BATCH {batch_index}:\\n{extracted}")
+
+        notes = self._compress_coverage_notes(question, notes)
+        return (
+            """
+You are DocSpace, a professional document analysis assistant.
+Answer directly and comprehensively using only supplied document-derived
+evidence. Preserve meaningful distinctions and cite only source numbers
+present in the notes. Do not invent facts or include internal reasoning.
+Return only the final answer.
+""",
+            f"USER QUESTION:\\n{question}\\n\\n"
+            f"DOCUMENT-DERIVED EVIDENCE:\\n{'\\n\\n'.join(notes)}\\n\\n"
+            "Prepare one consolidated answer with source citations.",
+        )
+
+
 # Reuse one service instance throughout the application.
 chat_service = ChatService()
