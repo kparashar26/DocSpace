@@ -12,6 +12,7 @@ with existing imports throughout the DocSpace backend.
 """
 
 import logging
+import json
 
 import httpx
 
@@ -342,6 +343,184 @@ class OllamaService:
 
             raise LLMError(
                 "The LLM provider returned an invalid response."
+            ) from exc
+
+    def _stream_ollama(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        token_limit: int,
+    ):
+        """Yield content deltas from local Ollama or Ollama Cloud NDJSON."""
+        headers = {"Content-Type": "application/json"}
+
+        if self.provider == "ollama_cloud":
+            if not self.api_key:
+                raise LLMError("OLLAMA_API_KEY is required for Ollama Cloud.")
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "think": False,
+            "stream": True,
+            "options": {
+                "temperature": settings.OLLAMA_TEMPERATURE,
+                "num_predict": token_limit,
+            },
+        }
+
+        if self.provider == "local":
+            payload["options"]["num_ctx"] = settings.OLLAMA_NUM_CTX
+
+        with self.client.stream(
+            "POST",
+            f"{self.base_url}/api/chat",
+            headers=headers,
+            json=payload,
+        ) as response:
+            if response.status_code >= 400:
+                response.read()
+                self._raise_for_status(response)
+
+            for line in response.iter_lines():
+                if not line:
+                    continue
+
+                try:
+                    item = json.loads(line)
+                except ValueError as exc:
+                    raise LLMError(
+                        "Ollama returned an invalid streaming response."
+                    ) from exc
+
+                if item.get("error"):
+                    raise LLMError(str(item["error"]))
+
+                content = item.get("message", {}).get("content")
+                if isinstance(content, str) and content:
+                    yield content
+
+                if item.get("done") is True:
+                    break
+
+    def _stream_cloudflare(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        token_limit: int,
+    ):
+        """Yield content deltas from Cloudflare's OpenAI-compatible SSE API."""
+        headers = {
+            "Authorization": f"Bearer {settings.CLOUDFLARE_API_TOKEN}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": settings.OLLAMA_TEMPERATURE,
+            "max_completion_tokens": token_limit,
+            "reasoning_effort": settings.CLOUDFLARE_REASONING_EFFORT,
+            "stream": True,
+        }
+
+        with self.client.stream(
+            "POST",
+            f"{self.base_url}/chat/completions",
+            headers=headers,
+            json=payload,
+        ) as response:
+            if response.status_code >= 400:
+                response.read()
+                self._raise_for_status(response)
+
+            for line in response.iter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+
+                try:
+                    item = json.loads(data)
+                except ValueError as exc:
+                    raise LLMError(
+                        "Cloudflare returned an invalid streaming response."
+                    ) from exc
+
+                choices = item.get("choices") or []
+                if not choices:
+                    continue
+
+                delta = choices[0].get("delta") or {}
+                content = delta.get("content")
+
+                if isinstance(content, str) and content:
+                    yield content
+
+    def stream_response(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        num_predict: int | None = None,
+    ):
+        """
+        Stream final answer text from the configured provider.
+
+        The caller owns cancellation by closing this generator. The HTTPX
+        context manager then closes the provider response immediately.
+        """
+        token_limit = self._effective_token_limit(num_predict)
+
+        try:
+            if self.provider == "cloudflare":
+                yield from self._stream_cloudflare(
+                    system_prompt,
+                    user_prompt,
+                    token_limit,
+                )
+            else:
+                yield from self._stream_ollama(
+                    system_prompt,
+                    user_prompt,
+                    token_limit,
+                )
+
+        except LLMError:
+            raise
+        except httpx.TimeoutException as exc:
+            logger.error(
+                "LLM stream timed out. Provider=%s, Timeout=%s seconds",
+                self.provider,
+                self.timeout,
+            )
+            raise LLMError(
+                "The LLM response timed out. Please try again."
+            ) from exc
+        except httpx.RequestError as exc:
+            logger.error(
+                "LLM streaming connection failed. Provider=%s, Error=%s",
+                self.provider,
+                str(exc),
+            )
+            raise LLMError(
+                "Could not connect to the configured LLM provider."
+            ) from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            logger.exception(
+                "Invalid LLM streaming response. Provider=%s",
+                self.provider,
+            )
+            raise LLMError(
+                "The LLM provider returned an invalid streaming response."
             ) from exc
 
     def close(self) -> None:
