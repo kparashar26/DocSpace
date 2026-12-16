@@ -16,6 +16,9 @@ services:
 
     environment:
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
+      OTEL_SERVICE_NAME: docspace-embedding
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
 
     ports:
       - "127.0.0.1:8001:8001"
@@ -60,12 +63,19 @@ services:
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
 
+      OTEL_SERVICE_NAME: docspace-api
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+
     depends_on:
       embedding:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
 
+    # Explicit IPv4 loopback binding
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -96,12 +106,10 @@ services:
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
 
-    # Wait for BGE-M3 before processing document jobs.
     depends_on:
       embedding:
         condition: service_healthy
 
-    # Run a dedicated Celery worker with one concurrent task.
     command:
       - celery
       - -A
@@ -120,15 +128,38 @@ services:
       - docspace-net
 
 
+  # -------------------------------------------------
+  # 4. OpenTelemetry Collector
+  # -------------------------------------------------
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    container_name: docspace-otel-collector
+
+    command:
+      - --config=/etc/otelcol-contrib/config.yaml
+
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+
+    restart: unless-stopped
+
+    networks:
+      - docspace-net
+
+
 # -------------------------------------------------
-# 4. Persistent BGE-M3 model cache
+# 5. Persistent BGE-M3 model cache
 # -------------------------------------------------
 volumes:
   bge_model_cache:
 
 
 # -------------------------------------------------
-# 5. Reuse the existing Docker network
+# 6. Reuse the existing Docker network
 # -------------------------------------------------
 networks:
   docspace-net:
