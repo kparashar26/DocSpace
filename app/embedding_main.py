@@ -7,6 +7,10 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
+from app.core.otel_runtime import (
+    configure_service_telemetry,
+    shutdown_service_telemetry,
+)
 from app.services.bge_model_service import bge_model_service
 
 
@@ -43,17 +47,33 @@ class RerankResponse(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load BGE-M3 before accepting embedding requests."""
+    """
+    Initialize telemetry and load BGE-M3 before accepting requests.
+    Shut down telemetry gracefully when the service stops.
+    """
 
     logger.info("Starting DocSpace embedding service.")
 
-    bge_model_service.load_model()
+    # Keep references to the providers so they can be shut down.
+    tracer_provider, meter_provider = configure_service_telemetry(
+        service_name="docspace-embedding",
+        app=app,
+    )
 
-    logger.info("Embedding service is ready.")
+    try:
+        bge_model_service.load_model()
 
-    yield
+        logger.info("Embedding service is ready.")
 
-    logger.info("Embedding service is shutting down.")
+        yield
+
+    finally:
+        logger.info("Shutting down DocSpace embedding service.")
+
+        shutdown_service_telemetry(
+            tracer_provider,
+            meter_provider,
+        )
 
 
 app = FastAPI(
@@ -67,15 +87,17 @@ app = FastAPI(
 def verify_api_key(api_key: str | None) -> None:
     """Authenticate internal API requests."""
 
+    expected_api_key = settings.EMBEDDING_SERVICE_API_KEY
+
     if not api_key:
         raise HTTPException(
             status_code=401,
             detail="Missing embedding service API key.",
         )
 
-    if not secrets.compare_digest(
+    if not expected_api_key or not secrets.compare_digest(
         api_key,
-        settings.EMBEDDING_SERVICE_API_KEY,
+        expected_api_key,
     ):
         raise HTTPException(
             status_code=401,
@@ -106,6 +128,7 @@ def generate_embeddings(
         alias="X-API-Key",
     ),
 ) -> EmbeddingResponse:
+    """Generate dense and optional sparse document embeddings."""
 
     verify_api_key(x_api_key)
 

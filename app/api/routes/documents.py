@@ -32,6 +32,7 @@ from app.services.storage_service import (
     download_document_file,
 )
 from app.services.qdrant_service import qdrant_service
+from opentelemetry.propagate import inject
 
 
 router = APIRouter(
@@ -251,7 +252,6 @@ async def upload_document(
             status_code=503,
             detail="Document processing queue is not configured.",
         )
-
     try:
         # Save the original file and create a pending database record.
         document = create_uploaded_document(
@@ -262,22 +262,25 @@ async def upload_document(
             mime_type=ALLOWED_MIME_TYPES[extension],
             workspace_id=workspace_id,
         )
-
     except ValueError as exc:
         raise HTTPException(
             status_code=422,
             detail=str(exc),
         ) from exc
 
-    # Publish only the document UUID to CloudAMQP.
+    # Inject the active API request's trace context into
+    # the Celery message for distributed tracing.
+    trace_headers = {}
+    inject(trace_headers)
+
     try:
+        # Publish the document-processing task to Celery.
         process_document_task.apply_async(
             args=[str(document.id)],
+            headers=trace_headers,
         )
-
     except Exception as exc:
-        # Keep the database record and original file for diagnosis
-        # or future recovery if publishing to the broker fails.
+        # Keep the uploaded document record for diagnosis.
         db.rollback()
 
         failed_document = db.get(
@@ -290,6 +293,11 @@ async def upload_document(
             db.commit()
             db.refresh(failed_document)
 
+        logger.exception(
+            "Failed to queue document-processing task for document %s.",
+            document.id,
+        )
+
         raise HTTPException(
             status_code=503,
             detail=(
@@ -297,6 +305,7 @@ async def upload_document(
                 "could not be queued. Please contact an administrator."
             ),
         ) from exc
+
 
     return {
         "message": "Document uploaded. Processing has been queued.",

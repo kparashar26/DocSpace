@@ -14,3 +14,11 @@ numpy
 # BGE-M3 model implementation.
 # This installs the required model dependencies, including PyTorch.
 FlagEmbedding
+
+# OpenTelemetry SDK and OTLP exporters.
+opentelemetry-api
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+
+# Automatic FastAPI request instrumentation.
+opentelemetry-instrumentation-fastapi

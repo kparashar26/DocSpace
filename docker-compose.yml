@@ -16,6 +16,8 @@ services:
 
     environment:
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
+
+      # OpenTelemetry
       OTEL_SERVICE_NAME: docspace-embedding
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
@@ -63,6 +65,7 @@ services:
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
 
+      # OpenTelemetry
       OTEL_SERVICE_NAME: docspace-api
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
@@ -73,7 +76,6 @@ services:
       otel-collector:
         condition: service_started
 
-    # Explicit IPv4 loopback binding
     ports:
       - "127.0.0.1:8000:8000"
 
@@ -106,9 +108,16 @@ services:
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
 
+      # OpenTelemetry
+      OTEL_SERVICE_NAME: docspace-worker
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+
     depends_on:
       embedding:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
 
     command:
       - celery
