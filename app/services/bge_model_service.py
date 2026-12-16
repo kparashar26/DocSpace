@@ -3,64 +3,53 @@ import logging
 from threading import Lock
 
 import numpy as np
-from FlagEmbedding import BGEM3FlagModel
+from FlagEmbedding import BGEM3FlagModel, FlagReranker
 
 
-# Create a logger so model-loading and embedding errors can be diagnosed.
 logger = logging.getLogger(__name__)
 
 
 class EmbeddingService:
     """
-    Handles BGE-M3 model loading and dense and sparse embedding generation.
+    Manage BGE-M3 embeddings and cross-encoder reranking.
 
-    This class runs inside the dedicated embedding service process.
-
-    The model is loaded once when the embedding service starts.
-    All incoming embedding requests reuse the same loaded model.
+    Both models run inside the dedicated embedding service process.
+    The reranker loads lazily, only when a reranking request arrives.
     """
 
     def __init__(
         self,
         model_name: str = "BAAI/bge-m3",
+        reranker_model_name: str = "BAAI/bge-reranker-v2-m3",
         device: str = "cpu",
         batch_size: int = 1,
         max_length: int = 512,
     ):
-        # Store model configuration without loading the model immediately.
         self.model_name = model_name
+        self.reranker_model_name = reranker_model_name
         self.device = device
         self.batch_size = batch_size
         self.max_length = max_length
 
-        # Keep the model reference empty until it is loaded.
         self._model = None
+        self._reranker = None
 
-        # BGE-M3 dense embeddings have 1024 dimensions.
         self.vector_size = 1024
 
-        # Prevent multiple threads from loading the model simultaneously.
+        # Protect model initialization from concurrent requests.
         self._model_load_lock = Lock()
+        self._reranker_load_lock = Lock()
 
-        # BGE-M3 inference is serialized to avoid concurrent CPU inference.
+        # Serialize CPU inference to control memory and CPU usage.
         self._inference_lock = Lock()
 
     def _load_model(self) -> None:
-        """
-        Load BGE-M3 once.
+        """Load the BGE-M3 embedding model once."""
 
-        The second check inside the lock prevents two threads from
-        loading separate model instances at the same time.
-        """
-
-        # Return immediately if the model is already loaded.
         if self._model is not None:
             return
 
-        # Only one thread can enter the model-loading section at a time.
         with self._model_load_lock:
-
-            # Check again after acquiring the lock.
             if self._model is not None:
                 return
 
@@ -70,7 +59,6 @@ class EmbeddingService:
                     self.model_name,
                 )
 
-                # Use FP32 because this machine is configured for CPU inference.
                 self._model = BGEM3FlagModel(
                     self.model_name,
                     use_fp16=False,
@@ -80,29 +68,65 @@ class EmbeddingService:
                 logger.info("BGE-M3 model loaded successfully.")
 
             except Exception:
-                logger.exception("Failed to load the BGE-M3 model.")
+                logger.exception(
+                    "Failed to load the BGE-M3 model."
+                )
+                raise
+
+    def _load_reranker(self) -> None:
+        """Load the cross-encoder reranker only when needed."""
+
+        if self._reranker is not None:
+            return
+
+        with self._reranker_load_lock:
+            if self._reranker is not None:
+                return
+
+            try:
+                logger.info(
+                    "Loading reranker model: %s",
+                    self.reranker_model_name,
+                )
+
+                self._reranker = FlagReranker(
+                    self.reranker_model_name,
+                    query_max_length=256,
+                    passage_max_length=512,
+                    use_fp16=False,
+                    devices=[self.device],
+                )
+
+                logger.info(
+                    "Cross-encoder reranker loaded successfully."
+                )
+
+            except Exception:
+                logger.exception(
+                    "Failed to load the cross-encoder reranker."
+                )
                 raise
 
     def load_model(self) -> None:
-        """
-        Public method called when the embedding service starts.
-
-        This ensures the model is loaded before the service accepts
-        embedding requests.
-        """
+        """Load the embedding model during service startup."""
 
         self._load_model()
 
     @property
     def is_loaded(self) -> bool:
-        """Return whether the BGE-M3 model has been loaded."""
+        """Check whether the embedding model is loaded."""
 
         return self._model is not None
 
-    def _validate_texts(self, texts: list[str]) -> None:
-        """Validate input before passing text to the embedding model."""
+    @property
+    def is_reranker_loaded(self) -> bool:
+        """Check whether the reranker has been loaded."""
 
-        # Reject invalid or empty text values.
+        return self._reranker is not None
+
+    def _validate_texts(self, texts: list[str]) -> None:
+        """Validate embedding inputs."""
+
         if any(
             not isinstance(text, str) or not text.strip()
             for text in texts
@@ -116,28 +140,16 @@ class EmbeddingService:
         texts: list[str],
         include_sparse: bool = False,
     ) -> tuple[list[list[float]], list[dict] | None]:
-        """
-        Generate dense embeddings and optionally sparse embeddings.
+        """Generate dense and optional sparse BGE-M3 vectors."""
 
-        Dense vectors represent semantic meaning.
-        Sparse vectors represent weighted lexical terms.
-        """
-
-        # Avoid unnecessary model calls for empty input.
         if not texts:
             return [], [] if include_sparse else None
 
-        # Validate all input texts.
         self._validate_texts(texts)
-
-        # Ensure the model is available.
         self._load_model()
 
         try:
-            # Only one thread performs model inference at a time.
             with self._inference_lock:
-
-                # Generate dense vectors and optionally sparse weights.
                 result = self._model.encode(
                     texts,
                     batch_size=self.batch_size,
@@ -147,13 +159,11 @@ class EmbeddingService:
                     return_colbert_vecs=False,
                 )
 
-            # Convert dense vectors into a consistent NumPy array.
             dense_vectors = np.asarray(
                 result["dense_vecs"],
                 dtype=np.float32,
             )
 
-            # Validate dense vector dimensions.
             if (
                 dense_vectors.ndim != 2
                 or dense_vectors.shape[1] != self.vector_size
@@ -164,23 +174,18 @@ class EmbeddingService:
                     f"received {dense_vectors.shape}."
                 )
 
-            # Reject invalid dense vector values.
             if not np.isfinite(dense_vectors).all():
                 raise ValueError(
                     "Dense embeddings contain invalid values."
                 )
 
-            # Convert dense vectors into ordinary Python lists.
             dense_output = dense_vectors.tolist()
 
-            # Return dense embeddings only when sparse output is not requested.
             if not include_sparse:
                 return dense_output, None
 
-            # Read BGE-M3 learned lexical weights.
             lexical_weights = result["lexical_weights"]
 
-            # Ensure one sparse representation exists for every input text.
             if len(lexical_weights) != len(texts):
                 raise ValueError(
                     "Sparse embedding count does not match input count."
@@ -189,8 +194,6 @@ class EmbeddingService:
             sparse_output = []
 
             for weights in lexical_weights:
-
-                # Convert token IDs and weights into Qdrant-compatible arrays.
                 sorted_weights = sorted(
                     (
                         (int(token_id), float(weight))
@@ -200,30 +203,24 @@ class EmbeddingService:
                     key=lambda item: item[0],
                 )
 
-                # Separate token IDs from their corresponding weights.
                 indices = [
-                    item[0]
-                    for item in sorted_weights
+                    item[0] for item in sorted_weights
                 ]
 
                 values = [
-                    item[1]
-                    for item in sorted_weights
+                    item[1] for item in sorted_weights
                 ]
 
-                # Reject empty sparse representations.
                 if not indices:
                     raise ValueError(
                         "BGE-M3 generated an empty sparse embedding."
                     )
 
-                # Reject invalid sparse vector values.
                 if not np.isfinite(values).all():
                     raise ValueError(
                         "Sparse embeddings contain invalid values."
                     )
 
-                # Store sparse vectors in a serializable format.
                 sparse_output.append(
                     {
                         "indices": indices,
@@ -256,27 +253,19 @@ class EmbeddingService:
         """Generate a dense embedding for a search question."""
 
         embeddings = self.embed_documents([text])
-
         return embeddings[0]
 
     def embed_documents_with_sparse(
         self,
         texts: list[str],
     ) -> list[dict]:
-        """
-        Generate dense and sparse embeddings for document chunks.
-
-        Each returned item contains:
-        - dense: 1024-dimensional dense vector.
-        - sparse: token indices and their learned weights.
-        """
+        """Generate dense and sparse document embeddings."""
 
         dense_vectors, sparse_vectors = self._encode(
             texts,
             include_sparse=True,
         )
 
-        # Combine both representations for each corresponding text.
         return [
             {
                 "dense": dense_vector,
@@ -289,14 +278,68 @@ class EmbeddingService:
         ]
 
     def embed_query_with_sparse(self, text: str) -> dict:
-        """Generate both representations for a user's search question."""
+        """Generate dense and sparse vectors for a query."""
 
-        # Generate both vectors in a single model inference call.
         embeddings = self.embed_documents_with_sparse([text])
-
         return embeddings[0]
 
+    def rerank(
+        self,
+        query: str,
+        passages: list[str],
+    ) -> list[float]:
+        """
+        Score each passage against the user's question.
 
-# Create exactly one reusable model service instance in this process.
-# The model is loaded during the embedding API startup.
+        Higher scores indicate greater relevance.
+        The returned scores follow the original passage order.
+        """
+
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Reranking query cannot be empty.")
+
+        if not passages:
+            return []
+
+        self._validate_texts(passages)
+
+        self._load_reranker()
+
+        pairs = [
+            [query.strip(), passage]
+            for passage in passages
+        ]
+
+        try:
+            with self._inference_lock:
+                scores = self._reranker.compute_score(
+                    pairs,
+                    normalize=False,
+                )
+
+            scores = np.asarray(
+                scores,
+                dtype=np.float32,
+            ).reshape(-1)
+
+            if len(scores) != len(passages):
+                raise RuntimeError(
+                    "Reranker returned an unexpected number of scores."
+                )
+
+            if not np.isfinite(scores).all():
+                raise RuntimeError(
+                    "Reranker returned invalid relevance scores."
+                )
+
+            return scores.tolist()
+
+        except Exception:
+            logger.exception(
+                "Cross-encoder reranking failed."
+            )
+            raise
+
+
+# One shared embedding and reranking service instance.
 bge_model_service = EmbeddingService()

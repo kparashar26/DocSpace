@@ -59,6 +59,19 @@ class Settings(BaseSettings):
     EMBEDDING_SERVICE_API_KEY: str
     EMBEDDING_SERVICE_TIMEOUT_SECONDS: int = 300
 
+
+
+
+    # Cross-encoder reranking configuration.
+    RERANKING_ENABLED: bool = True
+
+    # Retrieve at least 20 candidates before reranking.
+    RERANKING_CANDIDATE_MULTIPLIER: int = 4
+
+    # Limit candidate count to control CPU and memory usage.
+    RERANKING_MAX_CANDIDATES: int = 80
+
+
     # Load configuration from the project's .env file.
     model_config = SettingsConfigDict(
         env_file=".env",

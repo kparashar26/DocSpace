@@ -86,6 +86,7 @@ class RetrievalService:
             if workspace is None:
                 raise ValueError("Workspace not found.")
 
+    
     def retrieve(
         self,
         db: Session,
@@ -96,12 +97,11 @@ class RetrievalService:
         limit: int = 5,
     ) -> list[RetrievalResult]:
         """
-        Retrieve the most relevant chunks using BGE-M3 hybrid search.
-
-        This is the normal retrieval path for specific questions.
-        It searches the shared library unless a document or workspace
-        filter is supplied.
+        Retrieve hybrid-search candidates, verify them in PostgreSQL,
+        and rerank them before returning the final top-k passages.
         """
+
+        from app.core.config import settings
 
         self._validate_user(user_id)
         question = self._validate_question(question)
@@ -114,6 +114,195 @@ class RetrievalService:
             document_id=document_id,
             workspace_id=workspace_id,
         )
+
+        # Step 1: Generate BGE-M3 dense and sparse query vectors.
+        query_embeddings = (
+            self.embedding_service.embed_query_with_sparse(question)
+        )
+
+        # Step 2: Calculate the candidate pool size.
+        candidate_limit = min(
+            max(
+                limit * settings.RERANKING_CANDIDATE_MULTIPLIER,
+                20,
+            ),
+            settings.RERANKING_MAX_CANDIDATES,
+        )
+
+        # If reranking is disabled, retrieve only the requested top-k.
+        if not settings.RERANKING_ENABLED:
+            candidate_limit = limit
+
+        # Step 3: Retrieve candidates using Qdrant hybrid RRF.
+        points = self.qdrant_service.search_hybrid(
+            dense_query_vector=query_embeddings["dense"],
+            sparse_query_vector=query_embeddings["sparse"],
+            user_id=user_id,
+            document_id=document_id,
+            workspace_id=workspace_id,
+
+            # Important: return the full candidate pool, not just top-k.
+            limit=candidate_limit,
+            candidate_limit=candidate_limit,
+        )
+
+        if not points:
+            return []
+
+        ranked_chunk_ids = []
+
+        for point in points:
+            payload = point.payload or {}
+
+            try:
+                chunk_id = UUID(str(payload["chunk_id"]))
+
+                payload_document_id = UUID(
+                    str(payload["document_id"])
+                )
+
+                score = float(point.score)
+
+            except (KeyError, ValueError, TypeError):
+                logger.warning(
+                    "Ignoring a Qdrant result with invalid metadata."
+                )
+                continue
+
+            ranked_chunk_ids.append(
+                (chunk_id, payload_document_id, score)
+            )
+
+        if not ranked_chunk_ids:
+            return []
+
+        # Step 4: Verify every candidate against PostgreSQL.
+        chunk_ids = list({
+            item[0] for item in ranked_chunk_ids
+        })
+
+        statement = (
+            select(DocumentChunk, Document)
+            .join(
+                Document,
+                Document.id == DocumentChunk.document_id,
+            )
+            .where(
+                DocumentChunk.id.in_(chunk_ids),
+                Document.status == "ready",
+            )
+        )
+
+        if document_id is not None:
+            statement = statement.where(
+                Document.id == document_id
+            )
+
+        if workspace_id is not None:
+            statement = statement.where(
+                Document.workspace_id == workspace_id
+            )
+
+        # Shared-library behavior is preserved.
+        database_rows = db.execute(statement).all()
+
+        verified_chunks = {
+            chunk.id: (chunk, document)
+            for chunk, document in database_rows
+        }
+
+        results = []
+
+        # Preserve the Qdrant order until reranking is completed.
+        for chunk_id, payload_document_id, score in ranked_chunk_ids:
+            database_record = verified_chunks.get(chunk_id)
+
+            if database_record is None:
+                continue
+
+            chunk, document = database_record
+
+            # Verify document identity against PostgreSQL.
+            if chunk.document_id != payload_document_id:
+                continue
+
+            if (
+                not isinstance(chunk.content, str)
+                or not chunk.content.strip()
+            ):
+                continue
+
+            results.append(
+                RetrievalResult(
+                    chunk_id=str(chunk.id),
+                    document_id=str(document.id),
+                    filename=document.filename,
+                    chunk_index=chunk.chunk_index,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    text=chunk.content,
+                    score=score,
+                )
+            )
+
+        if not results:
+            return []
+
+        # Step 5: Rerank the verified candidates.
+        if settings.RERANKING_ENABLED:
+            try:
+                rerank_scores = self.embedding_service.rerank(
+                    query=question,
+                    passages=[
+                        chunk.text for chunk in results
+                    ],
+                )
+
+                if len(rerank_scores) != len(results):
+                    raise RuntimeError(
+                        "Reranker score count does not match candidates."
+                    )
+
+                # Replace the hybrid score with the reranker score.
+                for chunk, rerank_score in zip(
+                    results,
+                    rerank_scores,
+                ):
+                    chunk.score = rerank_score
+
+                # Sort by cross-encoder relevance, highest first.
+                results.sort(
+                    key=lambda chunk: chunk.score,
+                    reverse=True,
+                )
+
+                logger.info(
+                    "Reranked %s candidates and selected top %s.",
+                    len(results),
+                    limit,
+                )
+
+            except Exception:
+                # Retrieval must remain available if reranking fails.
+                logger.exception(
+                    "Reranking failed. Falling back to hybrid RRF ranking."
+                )
+
+                # Restore the original Qdrant RRF ranking.
+                results_by_id = {
+                    chunk.chunk_id: chunk
+                    for chunk in results
+                }
+
+                results = [
+                    results_by_id[str(chunk_id)]
+                    for chunk_id, _, _ in ranked_chunk_ids
+                    if str(chunk_id) in results_by_id
+                ]
+
+        # Step 6: Return only the final top-k passages.
+        return results[:limit]
+
 
         # Generate dense and sparse query embeddings.
         query_embeddings = (

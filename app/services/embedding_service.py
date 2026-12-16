@@ -277,6 +277,80 @@ class EmbeddingService:
 
         return embeddings[0]
 
+
+    
+    def rerank(
+        self,
+        query: str,
+        passages: list[str],
+    ) -> list[float]:
+        """
+        Ask the dedicated embedding service to rerank passages.
+
+        The API workers do not load the reranker model themselves.
+        """
+
+        if not passages:
+            return []
+
+        try:
+            response = self._get_client().post(
+                "/rerank",
+                json={
+                    "query": query,
+                    "passages": passages,
+                },
+            )
+
+            response.raise_for_status()
+
+            result = response.json()
+            scores = result.get("scores")
+
+            if (
+                not isinstance(scores, list)
+                or len(scores) != len(passages)
+            ):
+                raise RuntimeError(
+                    "Reranking service returned an invalid score count."
+                )
+
+            validated_scores = []
+
+            for score in scores:
+                if (
+                    isinstance(score, bool)
+                    or not isinstance(score, (int, float))
+                ):
+                    raise RuntimeError(
+                        "Reranking service returned an invalid score."
+                    )
+
+                validated_scores.append(float(score))
+
+            return validated_scores
+
+        except httpx.HTTPStatusError as exc:
+            logger.error(
+                "Reranking service returned HTTP %s: %s",
+                exc.response.status_code,
+                exc.response.text,
+            )
+
+            raise RuntimeError(
+                "Reranking service rejected the request."
+            ) from exc
+
+        except httpx.RequestError as exc:
+            logger.exception(
+                "Could not communicate with the reranking service."
+            )
+
+            raise RuntimeError(
+                "Reranking service is unavailable."
+            ) from exc
+
+
     def close(self) -> None:
         """
         Close the HTTP client when an API worker shuts down.
