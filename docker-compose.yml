@@ -1,33 +1,23 @@
 
 services:
 
-  # -------------------------------------------------
   # 1. Dedicated BGE-M3 embedding service
-  # -------------------------------------------------
   embedding:
     build:
       context: .
       dockerfile: Dockerfile.embedding
-
     container_name: docspace-embedding
-
     env_file:
       - .env
-
     environment:
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
-
-      # OpenTelemetry
       OTEL_SERVICE_NAME: docspace-embedding
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
-
     ports:
       - "127.0.0.1:8001:8001"
-
     volumes:
       - bge_model_cache:/root/.cache/huggingface
-
     healthcheck:
       test:
         - CMD
@@ -38,87 +28,62 @@ services:
       timeout: 10s
       retries: 40
       start_period: 10m
-
     restart: unless-stopped
-
     networks:
       - docspace-net
 
-
-  # -------------------------------------------------
-  # 2. Main DocSpace API - four Gunicorn workers
-  # -------------------------------------------------
+  # 2. Main DocSpace API
   api:
     build:
       context: .
       dockerfile: Dockerfile
-
     container_name: docspace-api
-
     env_file:
       - .env
-
     environment:
       REDIS_URL: redis://docspace-redis:6379/0
       QDRANT_URL: http://docspace-qdrant:6333
       EMBEDDING_SERVICE_URL: http://embedding:8001
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
-
-      # OpenTelemetry
       OTEL_SERVICE_NAME: docspace-api
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
-
     depends_on:
       embedding:
         condition: service_healthy
       otel-collector:
         condition: service_started
-
     ports:
       - "127.0.0.1:8000:8000"
-
     extra_hosts:
       - "host.docker.internal:host-gateway"
-
     restart: unless-stopped
-
     networks:
       - docspace-net
 
-
-  # -------------------------------------------------
-  # 3. Dedicated Celery document-processing worker
-  # -------------------------------------------------
+  # 3. Celery document-processing worker
   worker:
     build:
       context: .
       dockerfile: Dockerfile
-
     container_name: docspace-worker
-
     env_file:
       - .env
-
     environment:
       REDIS_URL: redis://docspace-redis:6379/0
       QDRANT_URL: http://docspace-qdrant:6333
       EMBEDDING_SERVICE_URL: http://embedding:8001
       EMBEDDING_SERVICE_API_KEY: ${EMBEDDING_SERVICE_API_KEY:?Set EMBEDDING_SERVICE_API_KEY in .env}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
-
-      # OpenTelemetry
       OTEL_SERVICE_NAME: docspace-worker
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
-
     depends_on:
       embedding:
         condition: service_healthy
       otel-collector:
         condition: service_started
-
     command:
       - celery
       - -A
@@ -127,49 +92,127 @@ services:
       - --loglevel=INFO
       - --concurrency=1
       - --hostname=docspace-worker@%h
-
     extra_hosts:
       - "host.docker.internal:host-gateway"
-
     restart: unless-stopped
-
     networks:
       - docspace-net
 
-
-  # -------------------------------------------------
-  # 4. OpenTelemetry Collector
-  # -------------------------------------------------
+  # 4. Existing OpenTelemetry Collector
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.167.0
     container_name: docspace-otel-collector
-
     command:
       - --config=/etc/otelcol-contrib/config.yaml
-
     volumes:
       - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
-
     ports:
       - "127.0.0.1:4317:4317"
       - "127.0.0.1:4318:4318"
-
     restart: unless-stopped
+    networks:
+      - docspace-net
 
+  # 5. Prometheus metrics database
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: docspace-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    restart: unless-stopped
+    networks:
+      - docspace-net
+
+  # 6. Grafana dashboards
+  grafana:
+    image: grafana/grafana:latest
+    container_name: docspace-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+      - tempo
+    restart: unless-stopped
+    networks:
+      - docspace-net
+
+  # 7. 
+  # 7. Tempo distributed tracing
+  tempo:
+    image: grafana/tempo:latest
+    container_name: docspace-tempo
+    command:
+      - -config.file=/etc/tempo.yaml
+    volumes:
+      - ./monitoring/tempo.yml:/etc/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    ports:
+      - "127.0.0.1:3200:3200"
+    restart: unless-stopped
     networks:
       - docspace-net
 
 
-# -------------------------------------------------
-# 5. Persistent BGE-M3 model cache
-# -------------------------------------------------
+  # 8. Docker container metrics
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.52.1
+    container_name: docspace-cadvisor
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+    networks:
+      - docspace-net
+
+  # 9. Docker Linux environment metrics
+  
+  # 9. Docker Linux environment metrics
+  node-exporter:
+    image: prom/node-exporter:v1.9.1
+    container_name: docspace-node-exporter
+    command:
+      - --path.rootfs=/host
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+    volumes:
+      - /:/host:ro
+    restart: unless-stopped
+    networks:
+      - docspace-net
+
+
+# Persistent volumes
 volumes:
   bge_model_cache:
+  prometheus_data:
+  grafana_data:
+  tempo_data:
 
-
-# -------------------------------------------------
-# 6. Reuse the existing Docker network
-# -------------------------------------------------
+# Reuse existing network
 networks:
   docspace-net:
     external: true
