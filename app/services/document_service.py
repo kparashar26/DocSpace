@@ -14,9 +14,12 @@ from app.models.workspace import Workspace
 from app.models.user import User
 
 from app.services.document_processing_service import (
+    ExtractedSegment,
     extract_document,
     chunk_extracted_segments,
 )
+
+from app.services.pii_service import get_pii_service
 from app.services.storage_service import (
     save_document_file,
     delete_document_file,
@@ -84,9 +87,8 @@ def create_uploaded_document(
             delete_document_file(storage_key)
         except Exception:
             logger.warning(
-                "Could not clean up uploaded file: %s",
-                storage_key,
-                exc_info=True,
+                "Could not clean up uploaded file from storage.",
+                exc_info=False,
             )
 
         raise
@@ -175,9 +177,30 @@ def _process_document_content(
             raise ValueError(
                 "No readable text was found in the document."
             )
+        # ---------------------------------------------------------
+# PII PROTECTION
+# Sanitize extracted text before chunking or persistence.
+# Preserve the original page information.
+# ---------------------------------------------------------
 
-        # Preserve the existing chunking configuration.
+        pii_service = get_pii_service()
+
+        sanitized_segments = [
+            ExtractedSegment(
+                content=pii_service.sanitize_text(segment.content),
+                page_start=segment.page_start,
+                page_end=segment.page_end,
+            )
+            for segment in segments
+]
+
+# Use sanitized text for all subsequent processing.
+        segments = sanitized_segments
+
+# Chunk only sanitized content.
         chunks = chunk_extracted_segments(segments)
+
+       
 
         if not chunks:
             raise ValueError(

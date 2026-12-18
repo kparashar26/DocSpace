@@ -1,0 +1,2826 @@
+﻿**********************
+Windows PowerShell transcript start
+Start time: 20261217110233
+Username: EX2INDIA\kparashar
+RunAs User: EX2INDIA\kparashar
+Configuration Name: 
+Machine: EXIPC320 (Microsoft Windows NT 10.0.26200.0)
+Host Application: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe -noexit -command try { . "c:\Users\kparashar\AppData\Local\Programs\Microsoft VS Code\fd90a6deb0\resources\app\out\vs\workbench\contrib\terminal\common\scripts\shellIntegration.ps1" } catch {}
+Process ID: 15164
+PSVersion: 5.1.26100.7920
+PSEdition: Desktop
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1.26100.7920
+BuildVersion: 10.0.26100.7920
+CLRVersion: 4.0.30319.42000
+WSManStackVersion: 3.0
+PSRemotingProtocolVersion: 2.3
+SerializationVersion: 1.1.0.1
+**********************
+Transcript started, output file is C:\Users\kparashar\Desktop\DocSpace\chat_pii_context.txt
+
+========== app/services/chat_service.py ==========
+
+import logging
+import re
+from datetime import datetime, timezone
+from uuid import UUID
+
+from sqlalchemy.orm import Session
+
+from app.models.chat_conversation import ChatConversation
+from app.models.chat_message import ChatMessage
+from app.models.message_citation import MessageCitation
+
+from app.services.llm_service import ollama_service
+from app.services.pii_service import get_pii_service
+from app.services.retrieval_service import (
+    RetrievalResult,
+    retrieval_service,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+class ChatService:
+    """
+    Coordinate document retrieval, AI response generation, and persistence.
+
+    Normal questions use BGE-M3 and Qdrant hybrid retrieval.
+
+    Document-wide questions process every available chunk. Character-based
+    batching reduces unnecessary Ollama calls without silently dropping
+    document content.
+
+    PII protection:
+    - Sanitize user questions before retrieval and persistence.
+    - Sanitize retrieved document content before LLM processing.
+    - Sanitize generated answers before persistence or delivery.
+    - Never stream raw LLM output to the frontend.
+    """
+
+    # Keep each extraction prompt within a controlled context budget.
+    DOCUMENT_BATCH_CHAR_LIMIT = 14000
+
+    # Split exceptionally large chunks into smaller pieces.
+    # Each piece keeps the same source number for citations.
+    MAX_SOURCE_SEGMENT_CHARS = 12000
+
+    # Keep intermediate model outputs concise.
+    EXTRACTION_NUM_PREDICT = 350
+    COMPRESSION_NUM_PREDICT = 350
+    FINAL_DOCUMENT_NUM_PREDICT = 900
+    NORMAL_ANSWER_NUM_PREDICT = 700
+
+    # Patterns indicating a request for document-wide coverage.
+    DOCUMENT_WIDE_PATTERNS = [
+        r"\b(all|every|complete|entire|whole|comprehensive)\b.{0,60}"
+        r"\b(topics?|chapters?|sections?|subjects?|concepts?|contents?)\b",
+
+        r"\b(topics?|chapters?|sections?|subjects?|concepts?)\b.{0,60}"
+        r"\b(covered|covers|included|discussed|mentioned|present)\b",
+
+        r"\b(list|identify|extract|outline)\b.{0,50}"
+        r"\b(all|every|complete|entire|main)\b.{0,40}"
+        r"\b(topics?|chapters?|sections?|subjects?|concepts?)\b",
+
+        r"\b(summarize|summary|overview|outline)\b.{0,50}"
+        r"\b(entire|whole|complete|full|document|file)\b",
+
+        r"\b(what|which)\b.{0,60}"
+        r"\b(does this document cover|is covered in this document)\b",
+    ]
+
+    @staticmethod
+    def _sanitize_text(text: str) -> str:
+        """Sanitize text using the shared PII service."""
+
+        if not isinstance(text, str) or not text:
+            return text
+
+        return get_pii_service().sanitize_text(text)
+
+    def _is_document_wide_question(self, question: str) -> bool:
+        """Determine whether the question requires complete coverage."""
+
+        normalized_question = question.lower().strip()
+
+        return any(
+            re.search(pattern, normalized_question)
+            for pattern in self.DOCUMENT_WIDE_PATTERNS
+        )
+
+    @staticmethod
+    def _format_source(
+        chunk: RetrievalResult,
+        reference_number: int,
+        content: str | None = None,
+        segment_number: int | None = None,
+    ) -> str:
+        """Format sanitized source content while preserving references."""
+
+        pii_service = get_pii_service()
+
+        page_info = ""
+
+        if chunk.page_start is not None:
+            page_info = f"Pages: {chunk.page_start}"
+
+            if (
+                chunk.page_end is not None
+                and chunk.page_end != chunk.page_start
+            ):
+                page_info += f"-{chunk.page_end}"
+
+        segment_info = ""
+
+        if segment_number is not None:
+            segment_info = f"\nSegment: {segment_number}"
+
+        # Sanitize retrieved content before including it in an LLM prompt.
+        source_content = content if content is not None else chunk.text
+        source_content = pii_service.sanitize_text(source_content)
+
+        # Filenames can also contain personal information.
+        safe_filename = pii_service.sanitize_text(chunk.filename)
+
+        return (
+            f"[Source {reference_number}]\n"
+            f"Document: {safe_filename}\n"
+            f"{page_info}\n"
+            f"Chunk index: {chunk.chunk_index}"
+            f"{segment_info}\n"
+            f"Content:\n{source_content}\n"
+        )
+
+    @staticmethod
+    def _build_source_context(
+        chunks: list[RetrievalResult],
+    ) -> str:
+        """Build a numbered context block for normal retrieval."""
+
+        sections = []
+
+        for index, chunk in enumerate(chunks, start=1):
+            sections.append(
+                ChatService._format_source(
+                    chunk=chunk,
+                    reference_number=index,
+                )
+            )
+
+        return "\n".join(sections)
+
+    def _build_document_batches(
+        self,
+        chunks: list[RetrievalResult],
+    ) -> list[str]:
+        """
+        Divide document content into character-bounded batches.
+
+        No source text is intentionally discarded. Source references
+        remain stable across all segments and batches.
+        """
+
+        batches: list[str] = []
+        current_parts: list[str] = []
+        current_size = 0
+
+        for reference_number, chunk in enumerate(chunks, start=1):
+            source_text = chunk.text
+
+            # Split a very large chunk while retaining its original citation.
+            segments = [
+                source_text[index:index + self.MAX_SOURCE_SEGMENT_CHARS]
+                for index in range(
+                    0,
+                    len(source_text),
+                    self.MAX_SOURCE_SEGMENT_CHARS,
+                )
+            ]
+
+            if not segments:
+                continue
+
+            for segment_number, segment in enumerate(segments, start=1):
+                formatted_source = self._format_source(
+                    chunk=chunk,
+                    reference_number=reference_number,
+                    content=segment,
+                    segment_number=(
+                        segment_number if len(segments) > 1 else None
+                    ),
+                )
+
+                # Flush the current batch before exceeding the character limit.
+                if (
+                    current_parts
+                    and current_size + len(formatted_source)
+                    > self.DOCUMENT_BATCH_CHAR_LIMIT
+                ):
+                    batches.append("\n".join(current_parts))
+                    current_parts = []
+                    current_size = 0
+
+                current_parts.append(formatted_source)
+                current_size += len(formatted_source)
+
+        if current_parts:
+            batches.append("\n".join(current_parts))
+
+        return batches
+
+    @staticmethod
+    def _group_text_by_character_limit(
+        items: list[str],
+        character_limit: int,
+    ) -> list[str]:
+        """Group intermediate notes without exceeding a character budget."""
+
+        groups: list[str] = []
+        current_items: list[str] = []
+        current_size = 0
+
+        for item in items:
+            item_size = len(item)
+
+            if (
+                current_items
+                and current_size + item_size > character_limit
+            ):
+                groups.append("\n\n".join(current_items))
+                current_items = []
+                current_size = 0
+
+            current_items.append(item)
+            current_size += item_size
+
+        if current_items:
+            groups.append("\n\n".join(current_items))
+
+        return groups
+
+    def _compress_coverage_notes(
+        self,
+        question: str,
+        coverage_notes: list[str],
+    ) -> list[str]:
+        """
+        Hierarchically compress notes if the complete notes are too large.
+
+        Source references must remain unchanged.
+        """
+
+        compression_system_prompt = """
+You are DocSpace, a document evidence compression assistant.
+
+Compress the supplied document coverage notes while preserving:
+1. Every distinct topic and meaningful subtopic.
+2. Important technical names and terminology.
+3. Every source reference exactly as written, such as [1] or [12].
+4. Any distinctions between similar but different concepts.
+
+Do not invent information.
+Do not remove source references.
+Do not add analysis narration or progress updates.
+Return concise, structured evidence notes only.
+"""
+
+        current_notes = coverage_notes
+        compression_round = 0
+
+        while (
+            len("\n\n".join(current_notes))
+            > self.DOCUMENT_BATCH_CHAR_LIMIT
+        ):
+            compression_round += 1
+
+            if compression_round > 5:
+                raise RuntimeError(
+                    "Document coverage notes remain too large after "
+                    "multiple compression rounds."
+                )
+
+            groups = self._group_text_by_character_limit(
+                current_notes,
+                self.DOCUMENT_BATCH_CHAR_LIMIT,
+            )
+
+            compressed_notes = []
+
+            for group_index, group in enumerate(groups, start=1):
+                prompt = f"""
+USER QUESTION:
+{question}
+
+COMPRESSION ROUND:
+{compression_round}
+
+NOTE GROUP:
+{group_index} of {len(groups)}
+
+DOCUMENT COVERAGE NOTES:
+{group}
+
+Preserve all distinct findings and source references.
+Return compact evidence notes, not a final conversational answer.
+"""
+
+                compressed = ollama_service.generate_response(
+                    system_prompt=compression_system_prompt,
+                    user_prompt=prompt,
+                    num_predict=self.COMPRESSION_NUM_PREDICT,
+                )
+
+                compressed_notes.append(
+                    f"COMPRESSED EVIDENCE GROUP {group_index}:\n"
+                    f"{compressed}"
+                )
+
+            current_notes = compressed_notes
+
+        return current_notes
+
+    def _generate_document_wide_answer(
+        self,
+        question: str,
+        chunks: list[RetrievalResult],
+    ) -> str:
+        """
+        Analyze every retrieved chunk and consolidate its findings.
+
+        All chunks are included in extraction batches. Original source
+        numbers remain stable across extraction and consolidation.
+        """
+
+        document_batches = self._build_document_batches(chunks)
+
+        if not document_batches:
+            return (
+                "I couldn't find readable content in the selected "
+                "document scope."
+            )
+
+        extraction_system_prompt = """
+You are DocSpace, a professional document analysis assistant.
+
+Extract evidence from the supplied document excerpts.
+
+Rules:
+1. Use only information present in the supplied excerpts.
+2. Identify distinct topics, chapters, subjects, concepts and subtopics.
+3. Preserve meaningful technical names and terminology.
+4. Do not invent missing topics or add generic subjects.
+5. Keep source reference numbers exactly as provided, such as [1] or [4].
+6. Include source references beside the findings they support.
+7. Avoid repeating the question.
+8. Do not provide analysis narration or progress updates.
+9. Return concise, structured coverage notes.
+"""
+
+        coverage_notes = []
+        total_batches = len(document_batches)
+
+        # First pass: extract evidence from every document batch.
+        for batch_index, batch_context in enumerate(
+            document_batches,
+            start=1,
+        ):
+            batch_prompt = f"""
+USER REQUEST:
+{question}
+
+DOCUMENT BATCH:
+{batch_index} of {total_batches}
+
+DOCUMENT EXCERPTS:
+{batch_context}
+
+Extract the distinct information supported by these excerpts.
+Preserve every source reference exactly.
+Do not add information from outside the excerpts.
+"""
+
+            notes = ollama_service.generate_response(
+                system_prompt=extraction_system_prompt,
+                user_prompt=batch_prompt,
+                num_predict=self.EXTRACTION_NUM_PREDICT,
+            )
+
+            coverage_notes.append(
+                f"DOCUMENT COVERAGE BATCH {batch_index}:\n{notes}"
+            )
+
+            logger.info(
+                "Completed document analysis batch %s of %s.",
+                batch_index,
+                total_batches,
+            )
+
+        # Second pass: compress notes only when necessary.
+        coverage_notes = self._compress_coverage_notes(
+            question=question,
+            coverage_notes=coverage_notes,
+        )
+
+        final_system_prompt = """
+You are DocSpace, a professional AI assistant for document understanding.
+
+Produce a clear, comprehensive and well-organized final answer.
+
+Rules:
+1. Answer the user's actual question directly.
+2. Use only the supplied document-derived evidence notes.
+3. Consolidate duplicate topics without losing meaningful distinctions.
+4. Organize topics into logical groups or chapters where evidence supports it.
+5. Include useful subtopics and technical concepts.
+6. Preserve important terminology from the source documents.
+7. Cite supporting source numbers using the exact [number] format.
+8. Only use source numbers present in the supplied notes.
+9. Do not invent information or unsupported chapter structures.
+10. Do not include internal reasoning, analysis narration or progress updates.
+11. Return only the final answer in professional language.
+"""
+
+        notes_context = "\n\n".join(coverage_notes)
+
+        final_prompt = f"""
+USER QUESTION:
+{question}
+
+DOCUMENT SCOPE:
+All {len(chunks)} retrieved document chunks were processed.
+They were examined in {total_batches} extraction batches.
+
+DOCUMENT-DERIVED EVIDENCE:
+{notes_context}
+
+Prepare one consolidated answer.
+Avoid duplicate topics while preserving meaningful subtopics.
+Cite the evidence beside the relevant findings.
+Do not claim details that are not supported by the evidence.
+"""
+
+        return ollama_service.generate_response(
+            system_prompt=final_system_prompt,
+            user_prompt=final_prompt,
+            num_predict=self.FINAL_DOCUMENT_NUM_PREDICT,
+        )
+
+    def _generate_normal_answer(
+        self,
+        question: str,
+        chunks: list[RetrievalResult],
+    ) -> str:
+        """Generate a grounded answer using normal hybrid retrieval."""
+
+        system_prompt = """
+You are DocSpace, a professional AI assistant that answers questions
+using the user's document library.
+
+Follow these rules:
+1. Answer using only the supplied document context.
+2. Do not invent facts or use unsupported external knowledge.
+3. Cite supporting sources using their reference numbers, such as [1].
+4. Only cite reference numbers present in the supplied context.
+5. If the context is insufficient, clearly explain what is missing.
+6. Give a direct, helpful and appropriately detailed answer.
+7. Use headings and bullet points when they improve readability.
+8. Do not pretend to have read documents that were not supplied.
+9. Do not reveal internal reasoning or progress narration.
+10. Return only the final answer to the user.
+"""
+
+        document_context = self._build_source_context(chunks)
+
+        user_prompt = f"""
+Answer the user's question using the document context below.
+
+DOCUMENT CONTEXT:
+{document_context}
+
+USER QUESTION:
+{question}
+
+Provide a clear answer and cite supporting statements using the
+source reference numbers. If the evidence is insufficient, say so.
+"""
+
+        return ollama_service.generate_response(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            num_predict=self.NORMAL_ANSWER_NUM_PREDICT,
+        )
+
+    def send_message(
+        self,
+        db: Session,
+        conversation: ChatConversation,
+        user_id: UUID,
+        question: str,
+        workspace_id: UUID | None = None,
+        limit: int = 5,
+    ) -> tuple[ChatMessage, ChatMessage, list[RetrievalResult]]:
+        """Retrieve evidence, generate an answer, and save the messages."""
+
+        if not isinstance(question, str):
+            raise ValueError("Question must be text.")
+
+        # Sanitize before classification, retrieval and persistence.
+        question = self._sanitize_text(question.strip())
+
+        if not question:
+            raise ValueError("Question cannot be empty.")
+
+        # A conversation is private to its owner.
+        if conversation.user_id != user_id:
+            raise PermissionError(
+                "You cannot access this conversation."
+            )
+
+        document_wide = self._is_document_wide_question(question)
+
+        if document_wide:
+            logger.info(
+                "Using complete document retrieval for conversation %s.",
+                conversation.id,
+            )
+
+            retrieved_chunks = (
+                retrieval_service.retrieve_document_chunks(
+                    db=db,
+                    user_id=user_id,
+                    document_id=conversation.document_id,
+                    workspace_id=workspace_id,
+                )
+            )
+
+        else:
+            retrieved_chunks = retrieval_service.retrieve(
+                db=db,
+                question=question,
+                user_id=user_id,
+                document_id=conversation.document_id,
+                workspace_id=workspace_id,
+                limit=limit,
+            )
+
+        if not retrieved_chunks:
+            answer = (
+                "I couldn't find any ready document content in the "
+                "selected document scope to answer your question. "
+                "Please check that the document has finished processing."
+            )
+
+        elif document_wide:
+            answer = self._generate_document_wide_answer(
+                question=question,
+                chunks=retrieved_chunks,
+            )
+
+        else:
+            answer = self._generate_normal_answer(
+                question=question,
+                chunks=retrieved_chunks,
+            )
+
+        # Sanitize generated output before database persistence.
+        answer = self._sanitize_text(answer)
+
+        user_message = ChatMessage(
+            conversation_id=conversation.id,
+            role="user",
+            content=question,
+        )
+
+        assistant_message = ChatMessage(
+            conversation_id=conversation.id,
+            role="assistant",
+            content=answer,
+        )
+
+        try:
+            db.add(user_message)
+            db.add(assistant_message)
+
+            # Flush to generate message IDs before creating citations.
+            db.flush()
+
+            cited_chunk_ids = set()
+
+            for chunk in retrieved_chunks:
+                if chunk.chunk_id in cited_chunk_ids:
+                    continue
+
+                cited_chunk_ids.add(chunk.chunk_id)
+
+                db.add(
+                    MessageCitation(
+                        message_id=assistant_message.id,
+                        chunk_id=chunk.chunk_id,
+                    )
+                )
+
+            conversation.updated_at = datetime.now(timezone.utc)
+
+            db.commit()
+
+            db.refresh(user_message)
+            db.refresh(assistant_message)
+
+            return (
+                user_message,
+                assistant_message,
+                retrieved_chunks,
+            )
+
+        except Exception:
+            db.rollback()
+
+            logger.exception(
+                "Failed to save chat messages and citations."
+            )
+            raise
+
+    def stream_message(
+        self,
+        conversation_id: UUID,
+        user_id: UUID,
+        question: str,
+        workspace_id: UUID | None = None,
+        limit: int = 5,
+    ):
+        """
+        Stream a chat turn as (event_name, JSON-ready payload) pairs.
+
+        The user question is sanitized before it is persisted.
+
+        Provider output is buffered and sanitized before delivery.
+        This intentionally prevents raw PII from leaking through
+        partially generated tokens.
+        """
+
+        from app.db.session import SessionLocal
+
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("Question cannot be empty.")
+
+        # Sanitize before persistence, classification and retrieval.
+        question = self._sanitize_text(question.strip())
+
+        if not question:
+            raise ValueError("Question cannot be empty.")
+
+        # Persist the sanitized question first.
+        with SessionLocal() as db:
+            conversation = (
+                db.query(ChatConversation)
+                .filter(
+                    ChatConversation.id == conversation_id,
+                    ChatConversation.user_id == user_id,
+                )
+                .first()
+            )
+
+            if conversation is None:
+                raise PermissionError("Conversation not found.")
+
+            document_id = conversation.document_id
+
+            user_message = ChatMessage(
+                conversation_id=conversation_id,
+                role="user",
+                content=question,
+            )
+
+            db.add(user_message)
+            conversation.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(user_message)
+
+            user_payload = {
+                "id": str(user_message.id),
+                "conversation_id": str(user_message.conversation_id),
+                "role": user_message.role,
+                "content": user_message.content,
+                "created_at": user_message.created_at.isoformat(),
+                "citations": [],
+            }
+
+        yield "start", {"user_message": user_payload}
+
+        yield "stage", {
+            "stage": "retrieving",
+            "message": "Searching your document libraryâ€¦",
+        }
+
+        document_wide = self._is_document_wide_question(question)
+
+        with SessionLocal() as db:
+            if document_wide:
+                retrieved_chunks = (
+                    retrieval_service.retrieve_document_chunks(
+                        db=db,
+                        user_id=user_id,
+                        document_id=document_id,
+                        workspace_id=workspace_id,
+                    )
+                )
+            else:
+                retrieved_chunks = retrieval_service.retrieve(
+                    db=db,
+                    question=question,
+                    user_id=user_id,
+                    document_id=document_id,
+                    workspace_id=workspace_id,
+                    limit=limit,
+                )
+
+        yield "stage", {
+            "stage": "sources",
+            "message": (
+                f"Found {len(retrieved_chunks)} relevant source chunks."
+            ),
+            "source_count": len(retrieved_chunks),
+        }
+
+        if not retrieved_chunks:
+            answer = (
+                "I couldn't find any ready document content in the "
+                "selected document scope to answer your question. "
+                "Please check that the document has finished processing."
+            )
+
+            tokens = (answer,)
+
+        elif document_wide:
+            yield "stage", {
+                "stage": "analyzing",
+                "message": (
+                    f"Analyzing all {len(retrieved_chunks)} document chunks. "
+                    "This may take a little longerâ€¦"
+                ),
+                "source_count": len(retrieved_chunks),
+            }
+
+            # Preserve the existing document-wide analysis workflow.
+            final_answer_prompt = self._build_document_wide_final_prompts(
+                question,
+                retrieved_chunks,
+            )
+
+            yield "stage", {
+                "stage": "generating",
+                "message": "Writing the consolidated answerâ€¦",
+            }
+
+            tokens = ollama_service.stream_response(
+                system_prompt=final_answer_prompt[0],
+                user_prompt=final_answer_prompt[1],
+                num_predict=self.FINAL_DOCUMENT_NUM_PREDICT,
+            )
+
+        else:
+            system_prompt = """
+You are DocSpace, a professional AI assistant that answers questions
+using the user's document library. Answer only from the supplied context.
+Do not invent facts. Cite supporting sources as [1], [2], etc., and only
+use reference numbers present in the context. If evidence is insufficient,
+say so clearly. Return only the final answer.
+"""
+
+            user_prompt = f"""
+DOCUMENT CONTEXT:
+{self._build_source_context(retrieved_chunks)}
+
+USER QUESTION:
+{question}
+
+Answer clearly and cite supporting statements using the source numbers.
+"""
+
+            yield "stage", {
+                "stage": "generating",
+                "message": "Generating an answer from your sourcesâ€¦",
+            }
+
+            tokens = ollama_service.stream_response(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                num_predict=self.NORMAL_ANSWER_NUM_PREDICT,
+            )
+
+        # ---------------------------------------------------------
+        # PII PROTECTION FOR STREAMING RESPONSES
+        #
+        # Do not yield raw provider tokens. Buffer the complete
+        # answer, sanitize it, then send the sanitized answer.
+        # ---------------------------------------------------------
+
+        answer_parts = []
+
+        try:
+            for token in tokens:
+                if token:
+                    answer_parts.append(token)
+
+        finally:
+            # Close the provider stream and release its connection.
+            close_stream = getattr(tokens, "close", None)
+
+            if callable(close_stream):
+                close_stream()
+
+        answer = "".join(answer_parts).strip()
+
+        if not answer:
+            raise RuntimeError(
+                "The AI provider returned an empty response."
+            )
+
+        # Sanitize before streaming or persistence.
+        answer = self._sanitize_text(answer)
+
+        if not answer:
+            raise RuntimeError(
+                "The AI provider returned an empty response "
+                "after sanitization."
+            )
+
+        # Only sanitized content reaches the frontend.
+        yield "token", {"text": answer}
+
+        yield "stage", {
+            "stage": "finalizing",
+            "message": "Saving your answer and source citationsâ€¦",
+        }
+
+        # Persist final answer and source links atomically.
+        with SessionLocal() as db:
+            conversation = (
+                db.query(ChatConversation)
+                .filter(
+                    ChatConversation.id == conversation_id,
+                    ChatConversation.user_id == user_id,
+                )
+                .first()
+            )
+
+            if conversation is None:
+                raise PermissionError("Conversation not found.")
+
+            assistant_message = ChatMessage(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=answer,
+            )
+
+            db.add(assistant_message)
+            db.flush()
+
+            seen_ids = set()
+
+            for chunk in retrieved_chunks:
+                if chunk.chunk_id in seen_ids:
+                    continue
+
+                seen_ids.add(chunk.chunk_id)
+
+                db.add(
+                    MessageCitation(
+                        message_id=assistant_message.id,
+                        chunk_id=chunk.chunk_id,
+                    )
+                )
+
+            conversation.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(assistant_message)
+
+            assistant_payload = {
+                "id": str(assistant_message.id),
+                "conversation_id": str(assistant_message.conversation_id),
+                "role": assistant_message.role,
+                "content": assistant_message.content,
+                "created_at": assistant_message.created_at.isoformat(),
+                "citations": [
+                    {
+                        "chunk_id": str(chunk.chunk_id),
+                        "document_id": str(chunk.document_id),
+                        "filename": self._sanitize_text(chunk.filename),
+                        "chunk_index": chunk.chunk_index,
+                        "page_start": chunk.page_start,
+                        "page_end": chunk.page_end,
+                        "score": chunk.score,
+                    }
+                    for chunk in retrieved_chunks
+                    if chunk.chunk_id in seen_ids
+                ],
+            }
+
+        yield "complete", {
+            "user_message": user_payload,
+            "assistant_message": assistant_payload,
+        }
+
+    def _build_document_wide_final_prompts(
+        self,
+        question: str,
+        chunks: list[RetrievalResult],
+    ) -> tuple[str, str]:
+        """
+        Run document coverage analysis and prepare final synthesis.
+
+        Retrieved document content is sanitized by _format_source().
+        """
+
+        document_batches = self._build_document_batches(chunks)
+
+        if not document_batches:
+            return (
+                "You are DocSpace. Explain that no readable content was found.",
+                question,
+            )
+
+        extraction_system_prompt = """
+You are DocSpace, a professional document analysis assistant.
+Extract concise evidence notes from the supplied excerpts. Use only
+provided information, preserve source references exactly, do not invent
+topics, and return structured coverage notes without narration.
+"""
+
+        notes = []
+
+        for batch_index, batch in enumerate(
+            document_batches,
+            start=1,
+        ):
+            prompt = (
+                f"USER REQUEST:\n{question}\n"
+                f"DOCUMENT BATCH {batch_index} OF {len(document_batches)}:\n"
+                f"{batch}\nExtract distinct supported findings and preserve "
+                "all source references."
+            )
+
+            extracted = ollama_service.generate_response(
+                system_prompt=extraction_system_prompt,
+                user_prompt=prompt,
+                num_predict=self.EXTRACTION_NUM_PREDICT,
+            )
+
+            notes.append(
+                f"DOCUMENT COVERAGE BATCH {batch_index}:\n{extracted}"
+            )
+
+        notes = self._compress_coverage_notes(question, notes)
+
+        return (
+            """
+You are DocSpace, a professional document analysis assistant.
+Answer directly and comprehensively using only supplied document-derived
+evidence. Preserve meaningful distinctions and cite only source numbers
+present in the notes. Do not invent facts or include internal reasoning.
+Return only the final answer.
+""",
+            f"USER QUESTION:\n{question}\n\n"
+            f"DOCUMENT-DERIVED EVIDENCE:\n{'\n\n'.join(notes)}\n\n"
+            "Prepare one consolidated answer with source citations.",
+        )
+
+
+# Reuse one service instance throughout the application.
+chat_service = ChatService()
+
+========== app/models/chat.py ==========
+app/models/chat.py (NOT FOUND)
+
+========== app/models/document.py ==========
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    func,
+)
+from sqlalchemy.dialects.postgresql import ENUM
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base
+
+
+# Map to the existing PostgreSQL document_source_type enum.
+# create_type=False prevents SQLAlchemy from attempting to create it.
+document_source_enum = ENUM(
+    "upload",
+    "google_drive",
+    name="document_source_type",
+    create_type=False,
+)
+
+
+# Map to the existing PostgreSQL document_status enum.
+# This fixes the VARCHAR versus document_status comparison error.
+document_status_enum = ENUM(
+    "pending",
+    "processing",
+    "ready",
+    "failed",
+    name="document_status",
+    create_type=False,
+)
+
+
+class Document(Base):
+    # Map this model to the existing PostgreSQL documents table.
+    __tablename__ = "documents"
+
+    # Preserve the existing unique constraint.
+    __table_args__ = (
+        UniqueConstraint(
+            "source_type",
+            "source_file_id",
+            name="uq_documents_source_type_source_file_id",
+        ),
+    )
+
+    # Primary key: generate UUID in Python.
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    # User who owns the document.
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    # Optional workspace/category assignment.
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    # Original document filename.
+    filename: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+    )
+
+    # Document origin: upload or Google Drive.
+    source_type: Mapped[str] = mapped_column(
+        document_source_enum,
+        nullable=False,
+    )
+
+    # Original source file identifier, when available.
+    source_file_id: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    # Location/key of the original file in Supabase Storage.
+    storage_key: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    # MIME type of the uploaded document.
+    mime_type: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+    )
+
+    # Original document size in bytes.
+    file_size_bytes: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+    )
+
+    # Processing status using the existing PostgreSQL enum.
+    status: Mapped[str] = mapped_column(
+        document_status_enum,
+        nullable=False,
+        server_default="pending",
+    )
+
+    # Number of pages, when applicable.
+    page_count: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    # Record creation timestamp.
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    # Record last-update timestamp.
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    # Relationship with the document owner.
+    user = relationship(
+        "User",
+        back_populates="documents",
+    )
+
+    # Relationship with the assigned workspace.
+    workspace = relationship(
+        "Workspace",
+        back_populates="documents",
+    )
+
+    # Relationship with the document's extracted chunks.
+    chunks = relationship(
+        "DocumentChunk",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+========== app/db/session.py ==========
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import settings
+
+
+# Create the database engine
+engine = create_engine(
+    settings.DATABASE_URL,
+    pool_pre_ping=True,
+)
+
+
+# Create a database session factory
+SessionLocal = sessionmaker(
+    bind=engine,
+    autoflush=False,
+    autocommit=False,
+    expire_on_commit=False,
+)
+
+
+# Dependency for database sessions
+def get_db():
+    db = SessionLocal()
+
+    try:
+        yield db
+    finally:
+        db.close()
+
+========== app/tests/test_pii_service.py ==========
+
+from app.services.pii_service import get_pii_service
+
+
+def test_redacts_email_address():
+    service = get_pii_service()
+
+    original = "Please contact user@example.com for details."
+    sanitized = service.sanitize_text(original)
+
+    assert "user@example.com" not in sanitized
+    assert "[EMAIL]" in sanitized
+
+
+def test_redacts_indian_pan():
+    service = get_pii_service()
+
+    original = "PAN number: ABCDE1234F"
+    sanitized = service.sanitize_text(original)
+
+    assert "ABCDE1234F" not in sanitized
+    assert "[PAN]" in sanitized
+
+
+def test_redacts_aadhaar_with_context():
+    service = get_pii_service()
+
+    original = "Aadhaar number: 2345 6789 0123"
+    sanitized = service.sanitize_text(original)
+
+    assert "2345 6789 0123" not in sanitized
+    assert "[AADHAAR]" in sanitized
+
+
+def test_redacts_indian_mobile_with_context():
+    service = get_pii_service()
+
+    original = "Mobile number: 9876543210"
+    sanitized = service.sanitize_text(original)
+
+    assert "9876543210" not in sanitized
+    assert "[PHONE]" in sanitized
+
+
+def test_non_pii_text_remains_unchanged():
+    service = get_pii_service()
+
+    original = "DocSpace stores and retrieves document chunks."
+    sanitized = service.sanitize_text(original)
+
+    assert sanitized == original
+
+
+def test_empty_text_remains_unchanged():
+    service = get_pii_service()
+
+    assert service.sanitize_text("") == ""
+
+========== app/tests/test_document_processing.py ==========
+
+from io import BytesIO
+import re
+
+import pymupdf
+import pytest
+
+from PIL import Image, ImageDraw, ImageFont
+from docx import Document as WordDocument
+
+from app.services.document_processing_service import (
+    extract_document,
+    chunk_extracted_segments,
+)
+
+
+def create_test_image():
+    """Create an image containing text for OCR testing."""
+
+    image = Image.new("RGB", (1800, 400), "white")
+    draw = ImageDraw.Draw(image)
+
+    font = ImageFont.load_default(size=80)
+
+    draw.text(
+        (80, 120),
+        "DOCSPACE OCR TEST 12345",
+        fill="black",
+        font=font,
+    )
+
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+
+    return buffer.getvalue()
+
+
+def normalize(text):
+    return re.sub(r"[^A-Z0-9]", "", text.upper())
+
+
+def test_txt_extraction():
+    content = b"DocSpace TXT extraction test."
+
+    segments = extract_document(content, "sample.txt")
+
+    assert len(segments) == 1
+    assert "DocSpace TXT extraction test." in segments[0].content
+    assert segments[0].page_start is None
+
+
+def test_pdf_embedded_image_ocr():
+    image_bytes = create_test_image()
+
+    pdf = pymupdf.open()
+    page = pdf.new_page(width=600, height=300)
+
+    page.insert_image(
+        page.rect,
+        stream=image_bytes,
+    )
+
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    segments = extract_document(pdf_bytes, "sample.pdf")
+
+    extracted_text = " ".join(
+        segment.content for segment in segments
+    )
+
+    assert "Embedded image OCR" in extracted_text
+    assert "DOCSPACEOCRTEST12345" in normalize(extracted_text)
+    assert segments[0].page_start == 1
+
+
+def test_docx_embedded_image_ocr():
+    image_bytes = create_test_image()
+
+    word_document = WordDocument()
+    word_document.add_paragraph("DocSpace DOCX text test.")
+
+    word_document.add_picture(BytesIO(image_bytes))
+
+    buffer = BytesIO()
+    word_document.save(buffer)
+
+    segments = extract_document(
+        buffer.getvalue(),
+        "sample.docx",
+    )
+
+    extracted_text = " ".join(
+        segment.content for segment in segments
+    )
+
+    assert "DocSpace DOCX text test." in extracted_text
+    assert "Embedded image OCR" in extracted_text
+    assert "DOCSPACEOCRTEST12345" in normalize(extracted_text)
+    assert segments[0].page_start is None
+
+
+def test_text_chunking():
+    segments = extract_document(
+        b"A " * 1500,
+        "sample.txt",
+    )
+
+    chunks = chunk_extracted_segments(
+        segments,
+        chunk_size=1000,
+        overlap=150,
+    )
+
+    assert len(chunks) > 1
+
+    for index, chunk in enumerate(chunks):
+        assert chunk.chunk_index == index
+        assert chunk.content.strip()
+
+
+def test_unsupported_file_type():
+    with pytest.raises(ValueError):
+        extract_document(b"test", "sample.png")
+
+========== app/tests/test_auth.py ==========
+"""Authentication endpoint tests."""
+
+========== pytest.ini ==========
+pytest.ini (NOT FOUND)
+
+========== pyproject.toml ==========
+pyproject.toml (NOT FOUND)
+
+========== conftest.py ==========
+conftest.py (NOT FOUND)
+
+========== app/tests/conftest.py ==========
+app/tests/conftest.py (NOT FOUND)
+
+========== CHAT MODEL DEFINITIONS ==========
+C:\Users\kparashar\Desktop\DocSpace\app\models\chat_conversation.py:10 class ChatConversation(Base):
+C:\Users\kparashar\Desktop\DocSpace\app\models\chat_message.py:21 class ChatMessage(Base):
+C:\Users\kparashar\Desktop\DocSpace\app\models\message_citation.py:10 class MessageCitation(Base):
+C:\Users\kparashar\Desktop\DocSpace\app\services\chat_service.py:24 class ChatService:
+C:\Users\kparashar\Desktop\DocSpace\app\services\retrieval_service.py:20 class RetrievalResult:
+
+========== PYTEST CONFIGURATION ==========
+
+**********************
+Windows PowerShell transcript end
+End time: 20261217110302
+**********************
+========== CHAT MODEL DEFINITIONS ==========
+
+========== app/models/chat_conversation.py ==========
+
+import uuid
+
+from sqlalchemy import DateTime, ForeignKey, String, Uuid, func
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+
+
+class ChatConversation(Base):
+    # Map this model to the existing PostgreSQL table.
+    __tablename__ = "chat_conversations"
+
+    # Generate UUIDs in Python because the database has no UUID default.
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    # Identify the user who owns this conversation.
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id"),
+        nullable=False,
+    )
+
+    # A NULL document_id means the conversation covers the entire library.
+    document_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("documents.id"),
+        nullable=True,
+    )
+
+    # Store the conversation title.
+    title: Mapped[str | None] = mapped_column(
+        String,
+        nullable=True,
+    )
+
+    # Let PostgreSQL supply the creation timestamp.
+    created_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    # PostgreSQL supplies the initial timestamp; SQLAlchemy updates it on edits.
+    updated_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+========== app/models/chat_message.py ==========
+
+import uuid
+
+from sqlalchemy import DateTime, ForeignKey, Text, Uuid, func
+from sqlalchemy.dialects.postgresql import ENUM
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+
+
+# Map to the existing PostgreSQL enum.
+# create_type=False prevents SQLAlchemy from trying to create the enum.
+message_role_enum = ENUM(
+    "user",
+    "assistant",
+    name="message_role",
+    create_type=False,
+)
+
+
+class ChatMessage(Base):
+    # Map this model to the existing PostgreSQL table.
+    __tablename__ = "chat_messages"
+
+    # Generate message UUIDs in Python.
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    # Identify the conversation to which this message belongs.
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("chat_conversations.id"),
+        nullable=False,
+    )
+
+    # Identify whether the message came from the user or the AI.
+    role: Mapped[str] = mapped_column(
+        message_role_enum,
+        nullable=False,
+    )
+
+    # Store the actual message content.
+    content: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+    )
+
+    # Record when the message was created.
+    created_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+========== app/models/message_citation.py ==========
+
+import uuid
+
+from sqlalchemy import ForeignKey, UniqueConstraint, Uuid
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+
+
+class MessageCitation(Base):
+    # Map this model to the existing PostgreSQL table.
+    __tablename__ = "message_citations"
+
+    # Keep the existing unique constraint on message_id and chunk_id.
+    __table_args__ = (
+        UniqueConstraint(
+            "message_id",
+            "chunk_id",
+            name="uq_message_chunk",
+        ),
+    )
+
+    # Generate citation UUIDs in Python.
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    # Identify the AI message that contains this citation.
+    message_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("chat_messages.id"),
+        nullable=False,
+    )
+
+    # Identify the document chunk used as a source.
+    chunk_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("document_chunks.id"),
+        nullable=False,
+    )
+
+========== app/services/retrieval_service.py ==========
+import logging
+from dataclasses import dataclass
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
+from app.models.workspace import Workspace
+
+from app.services.embedding_service import embedding_service
+from app.services.qdrant_service import qdrant_service
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RetrievalResult:
+    """Represents one verified document chunk retrieved from PostgreSQL."""
+
+    chunk_id: str
+    document_id: str
+    filename: str
+    chunk_index: int
+    page_start: int | None
+    page_end: int | None
+    text: str
+    score: float
+
+
+class RetrievalService:
+    """
+    Retrieve document chunks using hybrid search or complete library scans.
+
+    Qdrant handles semantic and lexical retrieval.
+    PostgreSQL remains the authoritative source for document content.
+
+    IMPORTANT:
+    The document library is shared. Uploader identity is not an access
+    restriction for reading or retrieving document chunks.
+    """
+
+    def __init__(self):
+        self.embedding_service = embedding_service
+        self.qdrant_service = qdrant_service
+
+    @staticmethod
+    def _validate_user(user_id: UUID) -> None:
+        """Validate the authenticated user ID without using it as a filter."""
+
+        if not isinstance(user_id, UUID):
+            raise ValueError("A valid authenticated user ID is required.")
+
+    @staticmethod
+    def _validate_question(question: str) -> str:
+        """Validate and normalize a retrieval question."""
+
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("Question cannot be empty.")
+
+        return question.strip()
+
+    @staticmethod
+    def _validate_scope(
+        db: Session,
+        document_id: UUID | None,
+        workspace_id: UUID | None,
+    ) -> None:
+        """Verify optional document and workspace filters exist."""
+
+        if document_id is not None:
+            document_exists = db.execute(
+                select(Document.id).where(
+                    Document.id == document_id,
+                )
+            ).scalar_one_or_none()
+
+            if document_exists is None:
+                raise ValueError("Document not found.")
+
+        if workspace_id is not None:
+            workspace = db.get(Workspace, workspace_id)
+
+            if workspace is None:
+                raise ValueError("Workspace not found.")
+
+    
+    def retrieve(
+        self,
+        db: Session,
+        question: str,
+        user_id: UUID,
+        document_id: UUID | None = None,
+        workspace_id: UUID | None = None,
+        limit: int = 5,
+    ) -> list[RetrievalResult]:
+        """
+        Retrieve hybrid-search candidates, verify them in PostgreSQL,
+        and rerank them before returning the final top-k passages.
+        """
+
+        from app.core.config import settings
+
+        self._validate_user(user_id)
+        question = self._validate_question(question)
+
+        if not isinstance(limit, int) or not 1 <= limit <= 20:
+            raise ValueError("Retrieval limit must be between 1 and 20.")
+
+        self._validate_scope(
+            db=db,
+            document_id=document_id,
+            workspace_id=workspace_id,
+        )
+
+        # Step 1: Generate BGE-M3 dense and sparse query vectors.
+        query_embeddings = (
+            self.embedding_service.embed_query_with_sparse(question)
+        )
+
+        # Step 2: Calculate the candidate pool size.
+        candidate_limit = min(
+            max(
+                limit * settings.RERANKING_CANDIDATE_MULTIPLIER,
+                20,
+            ),
+            settings.RERANKING_MAX_CANDIDATES,
+        )
+
+        # If reranking is disabled, retrieve only the requested top-k.
+        if not settings.RERANKING_ENABLED:
+            candidate_limit = limit
+
+        # Step 3: Retrieve candidates using Qdrant hybrid RRF.
+        points = self.qdrant_service.search_hybrid(
+            dense_query_vector=query_embeddings["dense"],
+            sparse_query_vector=query_embeddings["sparse"],
+            user_id=user_id,
+            document_id=document_id,
+            workspace_id=workspace_id,
+
+            # Important: return the full candidate pool, not just top-k.
+            limit=candidate_limit,
+            candidate_limit=candidate_limit,
+        )
+
+        if not points:
+            return []
+
+        ranked_chunk_ids = []
+
+        for point in points:
+            payload = point.payload or {}
+
+            try:
+                chunk_id = UUID(str(payload["chunk_id"]))
+
+                payload_document_id = UUID(
+                    str(payload["document_id"])
+                )
+
+                score = float(point.score)
+
+            except (KeyError, ValueError, TypeError):
+                logger.warning(
+                    "Ignoring a Qdrant result with invalid metadata."
+                )
+                continue
+
+            ranked_chunk_ids.append(
+                (chunk_id, payload_document_id, score)
+            )
+
+        if not ranked_chunk_ids:
+            return []
+
+        # Step 4: Verify every candidate against PostgreSQL.
+        chunk_ids = list({
+            item[0] for item in ranked_chunk_ids
+        })
+
+        statement = (
+            select(DocumentChunk, Document)
+            .join(
+                Document,
+                Document.id == DocumentChunk.document_id,
+            )
+            .where(
+                DocumentChunk.id.in_(chunk_ids),
+                Document.status == "ready",
+            )
+        )
+
+        if document_id is not None:
+            statement = statement.where(
+                Document.id == document_id
+            )
+
+        if workspace_id is not None:
+            statement = statement.where(
+                Document.workspace_id == workspace_id
+            )
+
+        # Shared-library behavior is preserved.
+        database_rows = db.execute(statement).all()
+
+        verified_chunks = {
+            chunk.id: (chunk, document)
+            for chunk, document in database_rows
+        }
+
+        results = []
+
+        # Preserve the Qdrant order until reranking is completed.
+        for chunk_id, payload_document_id, score in ranked_chunk_ids:
+            database_record = verified_chunks.get(chunk_id)
+
+            if database_record is None:
+                continue
+
+            chunk, document = database_record
+
+            # Verify document identity against PostgreSQL.
+            if chunk.document_id != payload_document_id:
+                continue
+
+            if (
+                not isinstance(chunk.content, str)
+                or not chunk.content.strip()
+            ):
+                continue
+
+            results.append(
+                RetrievalResult(
+                    chunk_id=str(chunk.id),
+                    document_id=str(document.id),
+                    filename=document.filename,
+                    chunk_index=chunk.chunk_index,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    text=chunk.content,
+                    score=score,
+                )
+            )
+
+        if not results:
+            return []
+
+        # Step 5: Rerank the verified candidates.
+        if settings.RERANKING_ENABLED:
+            try:
+                rerank_scores = self.embedding_service.rerank(
+                    query=question,
+                    passages=[
+                        chunk.text for chunk in results
+                    ],
+                )
+
+                if len(rerank_scores) != len(results):
+                    raise RuntimeError(
+                        "Reranker score count does not match candidates."
+                    )
+
+                # Replace the hybrid score with the reranker score.
+                for chunk, rerank_score in zip(
+                    results,
+                    rerank_scores,
+                ):
+                    chunk.score = rerank_score
+
+                # Sort by cross-encoder relevance, highest first.
+                results.sort(
+                    key=lambda chunk: chunk.score,
+                    reverse=True,
+                )
+
+                logger.info(
+                    "Reranked %s candidates and selected top %s.",
+                    len(results),
+                    limit,
+                )
+
+            except Exception:
+                # Retrieval must remain available if reranking fails.
+                logger.exception(
+                    "Reranking failed. Falling back to hybrid RRF ranking."
+                )
+
+                # Restore the original Qdrant RRF ranking.
+                results_by_id = {
+                    chunk.chunk_id: chunk
+                    for chunk in results
+                }
+
+                results = [
+                    results_by_id[str(chunk_id)]
+                    for chunk_id, _, _ in ranked_chunk_ids
+                    if str(chunk_id) in results_by_id
+                ]
+
+        # Step 6: Return only the final top-k passages.
+        return results[:limit]
+
+
+        # Generate dense and sparse query embeddings.
+        query_embeddings = (
+            self.embedding_service.embed_query_with_sparse(question)
+        )
+
+        # Retrieve additional candidates before Qdrant's RRF ranking.
+        candidate_limit = min(max(limit * 4, 20), 100)
+
+        # Search the shared Qdrant collection.
+        # user_id is retained for compatibility, not access filtering.
+        points = self.qdrant_service.search_hybrid(
+            dense_query_vector=query_embeddings["dense"],
+            sparse_query_vector=query_embeddings["sparse"],
+            user_id=user_id,
+            document_id=document_id,
+            workspace_id=workspace_id,
+            limit=limit,
+            candidate_limit=candidate_limit,
+        )
+
+        if not points:
+            return []
+
+        ranked_chunk_ids = []
+
+        for point in points:
+            payload = point.payload or {}
+
+            try:
+                chunk_id = UUID(str(payload["chunk_id"]))
+                payload_document_id = UUID(
+                    str(payload["document_id"])
+                )
+                score = float(point.score)
+
+            except (KeyError, ValueError, TypeError):
+                logger.warning(
+                    "Ignoring a Qdrant result with invalid metadata."
+                )
+                continue
+
+            ranked_chunk_ids.append(
+                (chunk_id, payload_document_id, score)
+            )
+
+        if not ranked_chunk_ids:
+            return []
+
+        # Retrieve authoritative content from PostgreSQL.
+        chunk_ids = list({
+            item[0] for item in ranked_chunk_ids
+        })
+
+        statement = (
+            select(DocumentChunk, Document)
+            .join(
+                Document,
+                Document.id == DocumentChunk.document_id,
+            )
+            .where(
+                DocumentChunk.id.in_(chunk_ids),
+                Document.status == "ready",
+            )
+        )
+
+        if document_id is not None:
+            statement = statement.where(
+                Document.id == document_id
+            )
+
+        if workspace_id is not None:
+            statement = statement.where(
+                Document.workspace_id == workspace_id
+            )
+
+        # Deliberately no Document.user_id filter:
+        # every authorized user can retrieve from the shared library.
+        database_rows = db.execute(statement).all()
+
+        verified_chunks = {
+            chunk.id: (chunk, document)
+            for chunk, document in database_rows
+        }
+
+        results = []
+
+        # Preserve Qdrant's ranking order.
+        for chunk_id, payload_document_id, score in ranked_chunk_ids:
+            database_record = verified_chunks.get(chunk_id)
+
+            if database_record is None:
+                continue
+
+            chunk, document = database_record
+
+            # Verify the Qdrant document reference against PostgreSQL.
+            if chunk.document_id != payload_document_id:
+                continue
+
+            if (
+                not isinstance(chunk.content, str)
+                or not chunk.content.strip()
+            ):
+                continue
+
+            results.append(
+                RetrievalResult(
+                    chunk_id=str(chunk.id),
+                    document_id=str(document.id),
+                    filename=document.filename,
+                    chunk_index=chunk.chunk_index,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    text=chunk.content,
+                    score=score,
+                )
+            )
+
+        return results
+
+    def retrieve_document_chunks(
+        self,
+        db: Session,
+        user_id: UUID,
+        document_id: UUID | None = None,
+        workspace_id: UUID | None = None,
+    ) -> list[RetrievalResult]:
+        """
+        Retrieve every ready chunk within the requested library scope.
+
+        This method is intended for document-wide questions, such as:
+        - List all topics covered in this document.
+        - Give me a complete chapter-wise overview.
+        - Summarize the entire document.
+        - What subjects are discussed across these documents?
+
+        Unlike semantic retrieval, this method does not use top-k ranking.
+        It reads all matching chunks from PostgreSQL in document order.
+
+        If document_id is None, it scans all ready documents in the shared
+        library, optionally restricted to a workspace.
+
+        Uploader identity is intentionally not an access filter.
+        """
+
+        self._validate_user(user_id)
+
+        self._validate_scope(
+            db=db,
+            document_id=document_id,
+            workspace_id=workspace_id,
+        )
+
+        statement = (
+            select(DocumentChunk, Document)
+            .join(
+                Document,
+                Document.id == DocumentChunk.document_id,
+            )
+            .where(
+                Document.status == "ready",
+            )
+        )
+
+        if document_id is not None:
+            statement = statement.where(
+                Document.id == document_id
+            )
+
+        if workspace_id is not None:
+            statement = statement.where(
+                Document.workspace_id == workspace_id
+            )
+
+        # Stable ordering makes document-wide processing predictable.
+        statement = statement.order_by(
+            Document.filename.asc(),
+            Document.id.asc(),
+            DocumentChunk.chunk_index.asc(),
+        )
+
+        # No uploader filter: the library is shared.
+        database_rows = db.execute(statement).all()
+
+        results = []
+
+        for chunk, document in database_rows:
+            if (
+                not isinstance(chunk.content, str)
+                or not chunk.content.strip()
+            ):
+                continue
+
+            results.append(
+                RetrievalResult(
+                    chunk_id=str(chunk.id),
+                    document_id=str(document.id),
+                    filename=document.filename,
+                    chunk_index=chunk.chunk_index,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    text=chunk.content,
+                    # This is an ordered document scan, not a relevance score.
+                    score=1.0,
+                )
+            )
+
+        logger.info(
+            "Retrieved %s complete document chunks for document_id=%s "
+            "workspace_id=%s",
+            len(results),
+            document_id,
+            workspace_id,
+        )
+
+        return results
+
+
+# Reuse one retrieval service instance throughout the application.
+retrieval_service = RetrievalService()
+
+========== PYTEST COLLECTION RESULTS ==========
+app/tests/test_document_processing.py::test_txt_extraction
+app/tests/test_document_processing.py::test_pdf_embedded_image_ocr
+app/tests/test_document_processing.py::test_docx_embedded_image_ocr
+app/tests/test_document_processing.py::test_text_chunking
+app/tests/test_document_processing.py::test_unsupported_file_type
+app/tests/test_pii_service.py::test_redacts_email_address
+app/tests/test_pii_service.py::test_redacts_indian_pan
+app/tests/test_pii_service.py::test_redacts_aadhaar_with_context
+app/tests/test_pii_service.py::test_redacts_indian_mobile_with_context
+app/tests/test_pii_service.py::test_non_pii_text_remains_unchanged
+app/tests/test_pii_service.py::test_empty_text_remains_unchanged
+test_ollama.py::test_configured_llm_connection
+test_permissions.py::test_permissions
+
+============================== warnings summary ===============================
+venv\Lib\site-packages\fastapi\telemetry\_api.py:10
+  C:\Users\kparashar\Desktop\DocSpace\venv\Lib\site-packages\fastapi\telemetry\_api.py:10: DeprecationWarning: The opentelemetry._logs module is deprecated since version 1.46.0 and will be removed in a future release. Use opentelemetry.logs instead.
+    from opentelemetry._logs import Logger, LoggerProvider, SeverityNumber
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+13 tests collected in 23.42s
+========== CHAT MODEL DEFINITIONS ==========
+
+========== app/models/chat_conversation.py ==========
+
+import uuid
+
+from sqlalchemy import DateTime, ForeignKey, String, Uuid, func
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+
+
+class ChatConversation(Base):
+    # Map this model to the existing PostgreSQL table.
+    __tablename__ = "chat_conversations"
+
+    # Generate UUIDs in Python because the database has no UUID default.
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    # Identify the user who owns this conversation.
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id"),
+        nullable=False,
+    )
+
+    # A NULL document_id means the conversation covers the entire library.
+    document_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("documents.id"),
+        nullable=True,
+    )
+
+    # Store the conversation title.
+    title: Mapped[str | None] = mapped_column(
+        String,
+        nullable=True,
+    )
+
+    # Let PostgreSQL supply the creation timestamp.
+    created_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    # PostgreSQL supplies the initial timestamp; SQLAlchemy updates it on edits.
+    updated_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+========== app/models/chat_message.py ==========
+
+import uuid
+
+from sqlalchemy import DateTime, ForeignKey, Text, Uuid, func
+from sqlalchemy.dialects.postgresql import ENUM
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+
+
+# Map to the existing PostgreSQL enum.
+# create_type=False prevents SQLAlchemy from trying to create the enum.
+message_role_enum = ENUM(
+    "user",
+    "assistant",
+    name="message_role",
+    create_type=False,
+)
+
+
+class ChatMessage(Base):
+    # Map this model to the existing PostgreSQL table.
+    __tablename__ = "chat_messages"
+
+    # Generate message UUIDs in Python.
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    # Identify the conversation to which this message belongs.
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("chat_conversations.id"),
+        nullable=False,
+    )
+
+    # Identify whether the message came from the user or the AI.
+    role: Mapped[str] = mapped_column(
+        message_role_enum,
+        nullable=False,
+    )
+
+    # Store the actual message content.
+    content: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+    )
+
+    # Record when the message was created.
+    created_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+========== app/models/message_citation.py ==========
+
+import uuid
+
+from sqlalchemy import ForeignKey, UniqueConstraint, Uuid
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+
+
+class MessageCitation(Base):
+    # Map this model to the existing PostgreSQL table.
+    __tablename__ = "message_citations"
+
+    # Keep the existing unique constraint on message_id and chunk_id.
+    __table_args__ = (
+        UniqueConstraint(
+            "message_id",
+            "chunk_id",
+            name="uq_message_chunk",
+        ),
+    )
+
+    # Generate citation UUIDs in Python.
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    # Identify the AI message that contains this citation.
+    message_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("chat_messages.id"),
+        nullable=False,
+    )
+
+    # Identify the document chunk used as a source.
+    chunk_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("document_chunks.id"),
+        nullable=False,
+    )
+
+========== app/services/retrieval_service.py ==========
+import logging
+from dataclasses import dataclass
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
+from app.models.workspace import Workspace
+
+from app.services.embedding_service import embedding_service
+from app.services.qdrant_service import qdrant_service
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class RetrievalResult:
+    """Represents one verified document chunk retrieved from PostgreSQL."""
+
+    chunk_id: str
+    document_id: str
+    filename: str
+    chunk_index: int
+    page_start: int | None
+    page_end: int | None
+    text: str
+    score: float
+
+
+class RetrievalService:
+    """
+    Retrieve document chunks using hybrid search or complete library scans.
+
+    Qdrant handles semantic and lexical retrieval.
+    PostgreSQL remains the authoritative source for document content.
+
+    IMPORTANT:
+    The document library is shared. Uploader identity is not an access
+    restriction for reading or retrieving document chunks.
+    """
+
+    def __init__(self):
+        self.embedding_service = embedding_service
+        self.qdrant_service = qdrant_service
+
+    @staticmethod
+    def _validate_user(user_id: UUID) -> None:
+        """Validate the authenticated user ID without using it as a filter."""
+
+        if not isinstance(user_id, UUID):
+            raise ValueError("A valid authenticated user ID is required.")
+
+    @staticmethod
+    def _validate_question(question: str) -> str:
+        """Validate and normalize a retrieval question."""
+
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("Question cannot be empty.")
+
+        return question.strip()
+
+    @staticmethod
+    def _validate_scope(
+        db: Session,
+        document_id: UUID | None,
+        workspace_id: UUID | None,
+    ) -> None:
+        """Verify optional document and workspace filters exist."""
+
+        if document_id is not None:
+            document_exists = db.execute(
+                select(Document.id).where(
+                    Document.id == document_id,
+                )
+            ).scalar_one_or_none()
+
+            if document_exists is None:
+                raise ValueError("Document not found.")
+
+        if workspace_id is not None:
+            workspace = db.get(Workspace, workspace_id)
+
+            if workspace is None:
+                raise ValueError("Workspace not found.")
+
+    
+    def retrieve(
+        self,
+        db: Session,
+        question: str,
+        user_id: UUID,
+        document_id: UUID | None = None,
+        workspace_id: UUID | None = None,
+        limit: int = 5,
+    ) -> list[RetrievalResult]:
+        """
+        Retrieve hybrid-search candidates, verify them in PostgreSQL,
+        and rerank them before returning the final top-k passages.
+        """
+
+        from app.core.config import settings
+
+        self._validate_user(user_id)
+        question = self._validate_question(question)
+
+        if not isinstance(limit, int) or not 1 <= limit <= 20:
+            raise ValueError("Retrieval limit must be between 1 and 20.")
+
+        self._validate_scope(
+            db=db,
+            document_id=document_id,
+            workspace_id=workspace_id,
+        )
+
+        # Step 1: Generate BGE-M3 dense and sparse query vectors.
+        query_embeddings = (
+            self.embedding_service.embed_query_with_sparse(question)
+        )
+
+        # Step 2: Calculate the candidate pool size.
+        candidate_limit = min(
+            max(
+                limit * settings.RERANKING_CANDIDATE_MULTIPLIER,
+                20,
+            ),
+            settings.RERANKING_MAX_CANDIDATES,
+        )
+
+        # If reranking is disabled, retrieve only the requested top-k.
+        if not settings.RERANKING_ENABLED:
+            candidate_limit = limit
+
+        # Step 3: Retrieve candidates using Qdrant hybrid RRF.
+        points = self.qdrant_service.search_hybrid(
+            dense_query_vector=query_embeddings["dense"],
+            sparse_query_vector=query_embeddings["sparse"],
+            user_id=user_id,
+            document_id=document_id,
+            workspace_id=workspace_id,
+
+            # Important: return the full candidate pool, not just top-k.
+            limit=candidate_limit,
+            candidate_limit=candidate_limit,
+        )
+
+        if not points:
+            return []
+
+        ranked_chunk_ids = []
+
+        for point in points:
+            payload = point.payload or {}
+
+            try:
+                chunk_id = UUID(str(payload["chunk_id"]))
+
+                payload_document_id = UUID(
+                    str(payload["document_id"])
+                )
+
+                score = float(point.score)
+
+            except (KeyError, ValueError, TypeError):
+                logger.warning(
+                    "Ignoring a Qdrant result with invalid metadata."
+                )
+                continue
+
+            ranked_chunk_ids.append(
+                (chunk_id, payload_document_id, score)
+            )
+
+        if not ranked_chunk_ids:
+            return []
+
+        # Step 4: Verify every candidate against PostgreSQL.
+        chunk_ids = list({
+            item[0] for item in ranked_chunk_ids
+        })
+
+        statement = (
+            select(DocumentChunk, Document)
+            .join(
+                Document,
+                Document.id == DocumentChunk.document_id,
+            )
+            .where(
+                DocumentChunk.id.in_(chunk_ids),
+                Document.status == "ready",
+            )
+        )
+
+        if document_id is not None:
+            statement = statement.where(
+                Document.id == document_id
+            )
+
+        if workspace_id is not None:
+            statement = statement.where(
+                Document.workspace_id == workspace_id
+            )
+
+        # Shared-library behavior is preserved.
+        database_rows = db.execute(statement).all()
+
+        verified_chunks = {
+            chunk.id: (chunk, document)
+            for chunk, document in database_rows
+        }
+
+        results = []
+
+        # Preserve the Qdrant order until reranking is completed.
+        for chunk_id, payload_document_id, score in ranked_chunk_ids:
+            database_record = verified_chunks.get(chunk_id)
+
+            if database_record is None:
+                continue
+
+            chunk, document = database_record
+
+            # Verify document identity against PostgreSQL.
+            if chunk.document_id != payload_document_id:
+                continue
+
+            if (
+                not isinstance(chunk.content, str)
+                or not chunk.content.strip()
+            ):
+                continue
+
+            results.append(
+                RetrievalResult(
+                    chunk_id=str(chunk.id),
+                    document_id=str(document.id),
+                    filename=document.filename,
+                    chunk_index=chunk.chunk_index,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    text=chunk.content,
+                    score=score,
+                )
+            )
+
+        if not results:
+            return []
+
+        # Step 5: Rerank the verified candidates.
+        if settings.RERANKING_ENABLED:
+            try:
+                rerank_scores = self.embedding_service.rerank(
+                    query=question,
+                    passages=[
+                        chunk.text for chunk in results
+                    ],
+                )
+
+                if len(rerank_scores) != len(results):
+                    raise RuntimeError(
+                        "Reranker score count does not match candidates."
+                    )
+
+                # Replace the hybrid score with the reranker score.
+                for chunk, rerank_score in zip(
+                    results,
+                    rerank_scores,
+                ):
+                    chunk.score = rerank_score
+
+                # Sort by cross-encoder relevance, highest first.
+                results.sort(
+                    key=lambda chunk: chunk.score,
+                    reverse=True,
+                )
+
+                logger.info(
+                    "Reranked %s candidates and selected top %s.",
+                    len(results),
+                    limit,
+                )
+
+            except Exception:
+                # Retrieval must remain available if reranking fails.
+                logger.exception(
+                    "Reranking failed. Falling back to hybrid RRF ranking."
+                )
+
+                # Restore the original Qdrant RRF ranking.
+                results_by_id = {
+                    chunk.chunk_id: chunk
+                    for chunk in results
+                }
+
+                results = [
+                    results_by_id[str(chunk_id)]
+                    for chunk_id, _, _ in ranked_chunk_ids
+                    if str(chunk_id) in results_by_id
+                ]
+
+        # Step 6: Return only the final top-k passages.
+        return results[:limit]
+
+
+        # Generate dense and sparse query embeddings.
+        query_embeddings = (
+            self.embedding_service.embed_query_with_sparse(question)
+        )
+
+        # Retrieve additional candidates before Qdrant's RRF ranking.
+        candidate_limit = min(max(limit * 4, 20), 100)
+
+        # Search the shared Qdrant collection.
+        # user_id is retained for compatibility, not access filtering.
+        points = self.qdrant_service.search_hybrid(
+            dense_query_vector=query_embeddings["dense"],
+            sparse_query_vector=query_embeddings["sparse"],
+            user_id=user_id,
+            document_id=document_id,
+            workspace_id=workspace_id,
+            limit=limit,
+            candidate_limit=candidate_limit,
+        )
+
+        if not points:
+            return []
+
+        ranked_chunk_ids = []
+
+        for point in points:
+            payload = point.payload or {}
+
+            try:
+                chunk_id = UUID(str(payload["chunk_id"]))
+                payload_document_id = UUID(
+                    str(payload["document_id"])
+                )
+                score = float(point.score)
+
+            except (KeyError, ValueError, TypeError):
+                logger.warning(
+                    "Ignoring a Qdrant result with invalid metadata."
+                )
+                continue
+
+            ranked_chunk_ids.append(
+                (chunk_id, payload_document_id, score)
+            )
+
+        if not ranked_chunk_ids:
+            return []
+
+        # Retrieve authoritative content from PostgreSQL.
+        chunk_ids = list({
+            item[0] for item in ranked_chunk_ids
+        })
+
+        statement = (
+            select(DocumentChunk, Document)
+            .join(
+                Document,
+                Document.id == DocumentChunk.document_id,
+            )
+            .where(
+                DocumentChunk.id.in_(chunk_ids),
+                Document.status == "ready",
+            )
+        )
+
+        if document_id is not None:
+            statement = statement.where(
+                Document.id == document_id
+            )
+
+        if workspace_id is not None:
+            statement = statement.where(
+                Document.workspace_id == workspace_id
+            )
+
+        # Deliberately no Document.user_id filter:
+        # every authorized user can retrieve from the shared library.
+        database_rows = db.execute(statement).all()
+
+        verified_chunks = {
+            chunk.id: (chunk, document)
+            for chunk, document in database_rows
+        }
+
+        results = []
+
+        # Preserve Qdrant's ranking order.
+        for chunk_id, payload_document_id, score in ranked_chunk_ids:
+            database_record = verified_chunks.get(chunk_id)
+
+            if database_record is None:
+                continue
+
+            chunk, document = database_record
+
+            # Verify the Qdrant document reference against PostgreSQL.
+            if chunk.document_id != payload_document_id:
+                continue
+
+            if (
+                not isinstance(chunk.content, str)
+                or not chunk.content.strip()
+            ):
+                continue
+
+            results.append(
+                RetrievalResult(
+                    chunk_id=str(chunk.id),
+                    document_id=str(document.id),
+                    filename=document.filename,
+                    chunk_index=chunk.chunk_index,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    text=chunk.content,
+                    score=score,
+                )
+            )
+
+        return results
+
+    def retrieve_document_chunks(
+        self,
+        db: Session,
+        user_id: UUID,
+        document_id: UUID | None = None,
+        workspace_id: UUID | None = None,
+    ) -> list[RetrievalResult]:
+        """
+        Retrieve every ready chunk within the requested library scope.
+
+        This method is intended for document-wide questions, such as:
+        - List all topics covered in this document.
+        - Give me a complete chapter-wise overview.
+        - Summarize the entire document.
+        - What subjects are discussed across these documents?
+
+        Unlike semantic retrieval, this method does not use top-k ranking.
+        It reads all matching chunks from PostgreSQL in document order.
+
+        If document_id is None, it scans all ready documents in the shared
+        library, optionally restricted to a workspace.
+
+        Uploader identity is intentionally not an access filter.
+        """
+
+        self._validate_user(user_id)
+
+        self._validate_scope(
+            db=db,
+            document_id=document_id,
+            workspace_id=workspace_id,
+        )
+
+        statement = (
+            select(DocumentChunk, Document)
+            .join(
+                Document,
+                Document.id == DocumentChunk.document_id,
+            )
+            .where(
+                Document.status == "ready",
+            )
+        )
+
+        if document_id is not None:
+            statement = statement.where(
+                Document.id == document_id
+            )
+
+        if workspace_id is not None:
+            statement = statement.where(
+                Document.workspace_id == workspace_id
+            )
+
+        # Stable ordering makes document-wide processing predictable.
+        statement = statement.order_by(
+            Document.filename.asc(),
+            Document.id.asc(),
+            DocumentChunk.chunk_index.asc(),
+        )
+
+        # No uploader filter: the library is shared.
+        database_rows = db.execute(statement).all()
+
+        results = []
+
+        for chunk, document in database_rows:
+            if (
+                not isinstance(chunk.content, str)
+                or not chunk.content.strip()
+            ):
+                continue
+
+            results.append(
+                RetrievalResult(
+                    chunk_id=str(chunk.id),
+                    document_id=str(document.id),
+                    filename=document.filename,
+                    chunk_index=chunk.chunk_index,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    text=chunk.content,
+                    # This is an ordered document scan, not a relevance score.
+                    score=1.0,
+                )
+            )
+
+        logger.info(
+            "Retrieved %s complete document chunks for document_id=%s "
+            "workspace_id=%s",
+            len(results),
+            document_id,
+            workspace_id,
+        )
+
+        return results
+
+
+# Reuse one retrieval service instance throughout the application.
+retrieval_service = RetrievalService()
+
+========== PYTEST COLLECTION RESULTS ==========
+app/tests/test_document_processing.py::test_txt_extraction
+app/tests/test_document_processing.py::test_pdf_embedded_image_ocr
+app/tests/test_document_processing.py::test_docx_embedded_image_ocr
+app/tests/test_document_processing.py::test_text_chunking
+app/tests/test_document_processing.py::test_unsupported_file_type
+app/tests/test_pii_service.py::test_redacts_email_address
+app/tests/test_pii_service.py::test_redacts_indian_pan
+app/tests/test_pii_service.py::test_redacts_aadhaar_with_context
+app/tests/test_pii_service.py::test_redacts_indian_mobile_with_context
+app/tests/test_pii_service.py::test_non_pii_text_remains_unchanged
+app/tests/test_pii_service.py::test_empty_text_remains_unchanged
+test_ollama.py::test_configured_llm_connection
+test_permissions.py::test_permissions
+
+============================== warnings summary ===============================
+venv\Lib\site-packages\fastapi\telemetry\_api.py:10
+  C:\Users\kparashar\Desktop\DocSpace\venv\Lib\site-packages\fastapi\telemetry\_api.py:10: DeprecationWarning: The opentelemetry._logs module is deprecated since version 1.46.0 and will be removed in a future release. Use opentelemetry.logs instead.
+    from opentelemetry._logs import Logger, LoggerProvider, SeverityNumber
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+13 tests collected in 13.87s

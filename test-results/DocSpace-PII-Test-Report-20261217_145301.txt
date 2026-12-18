@@ -1,0 +1,106 @@
+﻿**********************
+Windows PowerShell transcript start
+Start time: 20261217145301
+Username: EX2INDIA\kparashar
+RunAs User: EX2INDIA\kparashar
+Configuration Name: 
+Machine: EXIPC320 (Microsoft Windows NT 10.0.26200.0)
+Host Application: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe -noexit -command try { . "c:\Users\kparashar\AppData\Local\Programs\Microsoft VS Code\fd90a6deb0\resources\app\out\vs\workbench\contrib\terminal\common\scripts\shellIntegration.ps1" } catch {}
+Process ID: 34044
+PSVersion: 5.1.26100.7920
+PSEdition: Desktop
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1.26100.7920
+BuildVersion: 10.0.26100.7920
+CLRVersion: 4.0.30319.42000
+WSManStackVersion: 3.0
+PSRemotingProtocolVersion: 2.3
+SerializationVersion: 1.1.0.1
+**********************
+DOCSPACE PII VALIDATION
+Report: C:\Users\kparashar\Desktop\DocSpace\test-results\DocSpace-PII-Test-Report-20261217_145301.txt
+
+========== Python dependency consistency ==========
+
+RESULT: PASS
+
+========== PII dependency and model check ==========
+
+RESULT: PASS
+
+========== Backend syntax compilation ==========
+
+RESULT: PASS
+
+========== Complete backend pytest suite ==========
+
+RESULT: PASS
+
+========== Docker Compose configuration ==========
+
+RESULT: PASS
+
+========== API image verification ==========
+API image matches latest build
+RESULT: PASS
+
+========== Worker image verification ==========
+Worker image matches latest build
+RESULT: PASS
+
+========== Embedding image verification ==========
+Embedding image matches latest build
+RESULT: PASS
+
+========== API health and chat route check ==========
+API health and required routes passed
+RESULT: PASS
+
+========== Embedding and BGE-M3 health ==========
+BGE-M3 loaded: True
+Reranker loaded: False
+RESULT: PASS
+
+========== Redis connectivity ==========
+RESULT: PASS
+
+========== Qdrant connectivity ==========
+Qdrant health endpoint responded successfully
+RESULT: PASS
+
+========== Live Docker PII detection ==========
+
+RESULT: PASS
+
+========== Docker container status ==========
+
+RESULT: PASS
+
+========== FINAL TEST SUMMARY ==========
+
+Test                            Status
+----                            ------
+Python dependency consistency   PASS
+PII dependency and model check  PASS
+Backend syntax compilation      PASS
+Complete backend pytest suite   PASS
+Docker Compose configuration    PASS
+API image verification          PASS
+Worker image verification       PASS
+Embedding image verification    PASS
+API health and chat route check PASS
+Embedding and BGE-M3 health     PASS
+Redis connectivity              PASS
+Qdrant connectivity             PASS
+Live Docker PII detection       PASS
+Docker container status         PASS
+
+
+Passed: 14
+Failed: 0
+
+IMPORTANT: Authenticated document ingestion, PostgreSQL/Qdrant content inspection, normal chat and streaming chat end-to-end are not exercised by these checks.
+Those require a disposable authenticated test workflow.
+**********************
+Windows PowerShell transcript end
+End time: 20261217145429
+**********************

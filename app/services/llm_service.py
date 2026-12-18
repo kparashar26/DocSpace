@@ -7,12 +7,13 @@ Supported providers:
 - ollama_cloud: Ollama Cloud API
 - cloudflare: Cloudflare Workers AI OpenAI-compatible API
 
-The class name and singleton name are preserved for compatibility
-with existing imports throughout the DocSpace backend.
+Provider errors are intentionally sanitized. Raw HTTP response bodies
+and provider error messages must never be written to application logs
+or exposed through application exceptions.
 """
 
-import logging
 import json
+import logging
 
 import httpx
 
@@ -223,7 +224,12 @@ class OllamaService:
     def _raise_for_status(
         response: httpx.Response,
     ) -> None:
-        """Raise provider-neutral errors and log safe diagnostics."""
+        """
+        Raise a provider-neutral error.
+
+        IMPORTANT:
+        Never read, log, or expose the raw provider response body.
+        """
 
         try:
             response.raise_for_status()
@@ -231,15 +237,11 @@ class OllamaService:
         except httpx.HTTPStatusError as exc:
             status_code = response.status_code
 
-            try:
-                error_body = response.text[:2000]
-            except Exception:
-                error_body = "<Unable to read provider response body>"
-
+            # Log only the HTTP status. Do not log response.text,
+            # response.json(), request bodies, or provider error details.
             logger.error(
-                "LLM provider HTTP error: status=%s, response=%s",
+                "LLM provider HTTP error. HTTP status=%s",
                 status_code,
-                error_body,
             )
 
             if status_code in (401, 403):
@@ -247,25 +249,30 @@ class OllamaService:
                     "LLM authentication failed. Check the configured "
                     "provider credentials and permissions."
                 )
+
             elif status_code == 402:
                 message = (
                     "The LLM provider rejected the request because of "
                     "an account, usage, or billing restriction."
                 )
+
             elif status_code == 404:
                 message = (
                     "The configured LLM endpoint or model was not found. "
                     "Check the provider URL and model name."
                 )
+
             elif status_code == 429:
                 message = (
                     "The LLM provider rate limit or capacity limit was "
                     "reached. Wait briefly and try again."
                 )
+
             elif status_code >= 500:
                 message = (
                     "The LLM provider is temporarily unavailable."
                 )
+
             else:
                 message = (
                     f"The LLM provider returned HTTP {status_code}."
@@ -279,13 +286,7 @@ class OllamaService:
         user_prompt: str,
         num_predict: int | None = None,
     ) -> str:
-        """
-        Generate an LLM response.
-
-        num_predict is optional for backward compatibility.
-        Explicit token limits support document-wide chat,
-        extraction, and prompt-compression operations.
-        """
+        """Generate a response from the configured LLM provider."""
 
         token_limit = self._effective_token_limit(num_predict)
 
@@ -304,6 +305,7 @@ class OllamaService:
             )
 
         except LLMError as exc:
+            # LLMError messages in this service are controlled and generic.
             logger.error(
                 "LLM generation failed. Provider=%s, Model=%s, Error=%s",
                 self.provider,
@@ -324,10 +326,10 @@ class OllamaService:
             ) from exc
 
         except httpx.RequestError as exc:
+            # Do not log exception text because it may contain request URLs.
             logger.error(
-                "Could not connect to LLM provider. Provider=%s, Error=%s",
+                "Could not connect to LLM provider. Provider=%s",
                 self.provider,
-                str(exc),
             )
 
             raise LLMError(
@@ -336,7 +338,8 @@ class OllamaService:
             ) from exc
 
         except (ValueError, KeyError, TypeError) as exc:
-            logger.exception(
+            # Avoid logging exception details or response content.
+            logger.error(
                 "Invalid response received from LLM provider. Provider=%s",
                 self.provider,
             )
@@ -352,18 +355,30 @@ class OllamaService:
         token_limit: int,
     ):
         """Yield content deltas from local Ollama or Ollama Cloud NDJSON."""
-        headers = {"Content-Type": "application/json"}
+
+        headers = {
+            "Content-Type": "application/json",
+        }
 
         if self.provider == "ollama_cloud":
             if not self.api_key:
-                raise LLMError("OLLAMA_API_KEY is required for Ollama Cloud.")
+                raise LLMError(
+                    "OLLAMA_API_KEY is required for Ollama Cloud."
+                )
+
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {
+                    "role": "system",
+                    "content": system_prompt,
+                },
+                {
+                    "role": "user",
+                    "content": user_prompt,
+                },
             ],
             "think": False,
             "stream": True,
@@ -382,7 +397,10 @@ class OllamaService:
             headers=headers,
             json=payload,
         ) as response:
+
             if response.status_code >= 400:
+                # Consume the body for connection handling only.
+                # Never decode, log, or expose its contents.
                 response.read()
                 self._raise_for_status(response)
 
@@ -392,15 +410,20 @@ class OllamaService:
 
                 try:
                     item = json.loads(line)
+
                 except ValueError as exc:
                     raise LLMError(
                         "Ollama returned an invalid streaming response."
                     ) from exc
 
                 if item.get("error"):
-                    raise LLMError(str(item["error"]))
+                    # Provider error details may contain sensitive data.
+                    raise LLMError(
+                        "The Ollama provider returned a streaming error."
+                    )
 
                 content = item.get("message", {}).get("content")
+
                 if isinstance(content, str) and content:
                     yield content
 
@@ -414,16 +437,24 @@ class OllamaService:
         token_limit: int,
     ):
         """Yield content deltas from Cloudflare's OpenAI-compatible SSE API."""
+
         headers = {
             "Authorization": f"Bearer {settings.CLOUDFLARE_API_TOKEN}",
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
         }
+
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {
+                    "role": "system",
+                    "content": system_prompt,
+                },
+                {
+                    "role": "user",
+                    "content": user_prompt,
+                },
             ],
             "temperature": settings.OLLAMA_TEMPERATURE,
             "max_completion_tokens": token_limit,
@@ -437,6 +468,7 @@ class OllamaService:
             headers=headers,
             json=payload,
         ) as response:
+
             if response.status_code >= 400:
                 response.read()
                 self._raise_for_status(response)
@@ -446,23 +478,26 @@ class OllamaService:
                     continue
 
                 data = line[5:].strip()
+
                 if data == "[DONE]":
                     break
 
                 try:
                     item = json.loads(data)
+
                 except ValueError as exc:
                     raise LLMError(
                         "Cloudflare returned an invalid streaming response."
                     ) from exc
 
                 if item.get("error"):
-                    provider_error = item["error"]
-                    if isinstance(provider_error, dict):
-                        provider_error = provider_error.get("message", "Cloudflare stream failed.")
-                    raise LLMError(str(provider_error))
+                    # Do not propagate raw provider error messages.
+                    raise LLMError(
+                        "Cloudflare returned a streaming error."
+                    )
 
                 choices = item.get("choices") or []
+
                 if not choices:
                     continue
 
@@ -484,6 +519,7 @@ class OllamaService:
         The caller owns cancellation by closing this generator. The HTTPX
         context manager then closes the provider response immediately.
         """
+
         token_limit = self._effective_token_limit(num_predict)
 
         try:
@@ -493,6 +529,7 @@ class OllamaService:
                     user_prompt,
                     token_limit,
                 )
+
             else:
                 yield from self._stream_ollama(
                     system_prompt,
@@ -502,29 +539,34 @@ class OllamaService:
 
         except LLMError:
             raise
+
         except httpx.TimeoutException as exc:
             logger.error(
                 "LLM stream timed out. Provider=%s, Timeout=%s seconds",
                 self.provider,
                 self.timeout,
             )
+
             raise LLMError(
                 "The LLM response timed out. Please try again."
             ) from exc
+
         except httpx.RequestError as exc:
             logger.error(
-                "LLM streaming connection failed. Provider=%s, Error=%s",
+                "LLM streaming connection failed. Provider=%s",
                 self.provider,
-                str(exc),
             )
+
             raise LLMError(
                 "Could not connect to the configured LLM provider."
             ) from exc
+
         except (ValueError, KeyError, TypeError) as exc:
-            logger.exception(
+            logger.error(
                 "Invalid LLM streaming response. Provider=%s",
                 self.provider,
             )
+
             raise LLMError(
                 "The LLM provider returned an invalid streaming response."
             ) from exc

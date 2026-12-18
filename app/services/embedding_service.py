@@ -198,11 +198,9 @@ class EmbeddingService:
             }
 
         except httpx.HTTPStatusError as exc:
-            # Include the remote service's response detail in server logs.
             logger.error(
-                "Embedding service returned HTTP %s: %s",
+                "Embedding service returned HTTP status %s.",
                 exc.response.status_code,
-                exc.response.text,
             )
 
             raise RuntimeError(
@@ -332,9 +330,8 @@ class EmbeddingService:
 
         except httpx.HTTPStatusError as exc:
             logger.error(
-                "Reranking service returned HTTP %s: %s",
+                "Reranking service returned HTTP status %s.",
                 exc.response.status_code,
-                exc.response.text,
             )
 
             raise RuntimeError(

@@ -1,4 +1,3 @@
-
 import logging
 import re
 from datetime import datetime, timezone
@@ -11,6 +10,7 @@ from app.models.chat_message import ChatMessage
 from app.models.message_citation import MessageCitation
 
 from app.services.llm_service import ollama_service
+from app.services.pii_service import get_pii_service
 from app.services.retrieval_service import (
     RetrievalResult,
     retrieval_service,
@@ -29,16 +29,23 @@ class ChatService:
     Document-wide questions process every available chunk. Character-based
     batching reduces unnecessary Ollama calls without silently dropping
     document content.
+
+    PII protection:
+    - Sanitize user questions before retrieval and persistence.
+    - Sanitize retrieved document content before LLM processing.
+    - Sanitize filenames before LLM processing and citation delivery.
+    - Sanitize generated answers before persistence or delivery.
+    - Never stream raw LLM output to the frontend.
     """
 
     # Keep each extraction prompt within a controlled context budget.
     DOCUMENT_BATCH_CHAR_LIMIT = 14000
 
-    # Split exceptionally large chunks into smaller pieces. Each piece keeps
-    # the same source number so citations still point to the original chunk.
+    # Split exceptionally large chunks into smaller pieces.
+    # Each piece keeps the same source number for citations.
     MAX_SOURCE_SEGMENT_CHARS = 12000
 
-    # Keep intermediate model outputs concise to reduce consolidation cost.
+    # Keep intermediate model outputs concise.
     EXTRACTION_NUM_PREDICT = 350
     COMPRESSION_NUM_PREDICT = 350
     FINAL_DOCUMENT_NUM_PREDICT = 900
@@ -63,6 +70,50 @@ class ChatService:
         r"\b(does this document cover|is covered in this document)\b",
     ]
 
+    @staticmethod
+    def _sanitize_text(text: str) -> str:
+        """Sanitize text using the shared PII service."""
+
+        if not isinstance(text, str) or not text:
+            return text
+
+        return get_pii_service().sanitize_text(text)
+
+    @staticmethod
+    def _sanitize_filename(filename: str) -> str:
+        """
+        Sanitize PII in a filename while preserving its final extension.
+
+        Email addresses at the end of a filename stem can be missed when
+        the filename extension or an underscore follows the email address.
+        Separate the final extension and normalize filename separators
+        before passing the stem to the shared PII service.
+        """
+
+        if not isinstance(filename, str) or not filename:
+            return filename
+
+        stem, separator, extension = filename.rpartition(".")
+
+        if not separator:
+            stem = filename
+            extension = ""
+
+        # Make an email followed by a filename suffix detectable, e.g.
+        # user@example.com_document -> user@example.com _document.
+        normalized_stem = re.sub(
+            r"(\.[A-Za-z]{2,})(?=[_-])",
+            r"\1 ",
+            stem,
+        )
+
+        safe_stem = get_pii_service().sanitize_text(normalized_stem)
+
+        if separator:
+            return f"{safe_stem}.{extension}"
+
+        return safe_stem
+
     def _is_document_wide_question(self, question: str) -> bool:
         """Determine whether the question requires complete coverage."""
 
@@ -80,7 +131,9 @@ class ChatService:
         content: str | None = None,
         segment_number: int | None = None,
     ) -> str:
-        """Format source content while preserving its original reference."""
+        """Format sanitized source content while preserving references."""
+
+        pii_service = get_pii_service()
 
         page_info = ""
 
@@ -94,14 +147,20 @@ class ChatService:
                 page_info += f"-{chunk.page_end}"
 
         segment_info = ""
+
         if segment_number is not None:
             segment_info = f"\nSegment: {segment_number}"
 
+        # Sanitize retrieved content before including it in an LLM prompt.
         source_content = content if content is not None else chunk.text
+        source_content = pii_service.sanitize_text(source_content)
+
+        # Filenames can also contain personal information.
+        safe_filename = ChatService._sanitize_filename(chunk.filename)
 
         return (
             f"[Source {reference_number}]\n"
-            f"Document: {chunk.filename}\n"
+            f"Document: {safe_filename}\n"
             f"{page_info}\n"
             f"Chunk index: {chunk.chunk_index}"
             f"{segment_info}\n"
@@ -131,11 +190,10 @@ class ChatService:
         chunks: list[RetrievalResult],
     ) -> list[str]:
         """
-        Divide all document content into character-bounded batches.
+        Divide document content into character-bounded batches.
 
-        Unlike fixed five-chunk batching, this packs several small chunks
-        together and splits unusually large chunks. No source text is
-        intentionally discarded.
+        No source text is intentionally discarded. Source references
+        remain stable across all segments and batches.
         """
 
         batches: list[str] = []
@@ -168,8 +226,7 @@ class ChatService:
                     ),
                 )
 
-                # Flush the current batch before adding content that would
-                # exceed the configured character budget.
+                # Flush the current batch before exceeding the character limit.
                 if (
                     current_parts
                     and current_size + len(formatted_source)
@@ -225,8 +282,7 @@ class ChatService:
         """
         Hierarchically compress notes if the complete notes are too large.
 
-        This avoids placing an unlimited number of intermediate notes into
-        the final Ollama prompt. Source references must remain unchanged.
+        Source references must remain unchanged.
         """
 
         compression_system_prompt = """
@@ -307,8 +363,8 @@ Return compact evidence notes, not a final conversational answer.
         """
         Analyze every retrieved chunk and consolidate its findings.
 
-        All chunks are included in the extraction batches. Original source
-        numbers are stable across extraction and consolidation.
+        All chunks are included in extraction batches. Original source
+        numbers remain stable across extraction and consolidation.
         """
 
         document_batches = self._build_document_batches(chunks)
@@ -375,8 +431,7 @@ Do not add information from outside the excerpts.
                 total_batches,
             )
 
-        # Second pass: compress notes only when the final prompt would
-        # otherwise exceed the controlled character budget.
+        # Second pass: compress notes only when necessary.
         coverage_notes = self._compress_coverage_notes(
             question=question,
             coverage_notes=coverage_notes,
@@ -485,13 +540,13 @@ source reference numbers. If the evidence is insufficient, say so.
         if not isinstance(question, str):
             raise ValueError("Question must be text.")
 
-        question = question.strip()
+        # Sanitize before classification, retrieval and persistence.
+        question = self._sanitize_text(question.strip())
 
         if not question:
             raise ValueError("Question cannot be empty.")
 
-        # A conversation is private to its owner, even when its documents
-        # are available to other authorized users in the shared library.
+        # A conversation is private to its owner.
         if conversation.user_id != user_id:
             raise PermissionError(
                 "You cannot access this conversation."
@@ -505,7 +560,6 @@ source reference numbers. If the evidence is insufficient, say so.
                 conversation.id,
             )
 
-            # Retrieve all ready chunks in the selected document scope.
             retrieved_chunks = (
                 retrieval_service.retrieve_document_chunks(
                     db=db,
@@ -516,7 +570,6 @@ source reference numbers. If the evidence is insufficient, say so.
             )
 
         else:
-            # Keep normal questions on the existing hybrid retrieval path.
             retrieved_chunks = retrieval_service.retrieve(
                 db=db,
                 question=question,
@@ -545,7 +598,9 @@ source reference numbers. If the evidence is insufficient, say so.
                 chunks=retrieved_chunks,
             )
 
-        # Persist the user's question and the generated assistant answer.
+        # Sanitize generated output before database persistence.
+        answer = self._sanitize_text(answer)
+
         user_message = ChatMessage(
             conversation_id=conversation.id,
             role="user",
@@ -565,7 +620,6 @@ source reference numbers. If the evidence is insufficient, say so.
             # Flush to generate message IDs before creating citations.
             db.flush()
 
-            # Save citations for all chunks supplied to the answer process.
             cited_chunk_ids = set()
 
             for chunk in retrieved_chunks:
@@ -602,7 +656,6 @@ source reference numbers. If the evidence is insufficient, say so.
             )
             raise
 
-
     def stream_message(
         self,
         conversation_id: UUID,
@@ -614,18 +667,25 @@ source reference numbers. If the evidence is insufficient, say so.
         """
         Stream a chat turn as (event_name, JSON-ready payload) pairs.
 
-        Each database phase owns a short-lived session. The user message is
-        committed before retrieval/generation; the assistant and citations
-        are committed only after the provider finishes successfully.
+        The user question is sanitized before it is persisted.
+
+        Provider output is buffered and sanitized before delivery.
+        This intentionally prevents raw PII from leaking through
+        partially generated tokens.
         """
+
         from app.db.session import SessionLocal
 
         if not isinstance(question, str) or not question.strip():
             raise ValueError("Question cannot be empty.")
 
-        question = question.strip()
+        # Sanitize before persistence, classification and retrieval.
+        question = self._sanitize_text(question.strip())
 
-        # Persist the question first so cancellation never loses user input.
+        if not question:
+            raise ValueError("Question cannot be empty.")
+
+        # Persist the sanitized question first.
         with SessionLocal() as db:
             conversation = (
                 db.query(ChatConversation)
@@ -635,15 +695,18 @@ source reference numbers. If the evidence is insufficient, say so.
                 )
                 .first()
             )
+
             if conversation is None:
                 raise PermissionError("Conversation not found.")
 
             document_id = conversation.document_id
+
             user_message = ChatMessage(
                 conversation_id=conversation_id,
                 role="user",
                 content=question,
             )
+
             db.add(user_message)
             conversation.updated_at = datetime.now(timezone.utc)
             db.commit()
@@ -659,19 +722,23 @@ source reference numbers. If the evidence is insufficient, say so.
             }
 
         yield "start", {"user_message": user_payload}
+
         yield "stage", {
             "stage": "retrieving",
             "message": "Searching your document library…",
         }
 
         document_wide = self._is_document_wide_question(question)
+
         with SessionLocal() as db:
             if document_wide:
-                retrieved_chunks = retrieval_service.retrieve_document_chunks(
-                    db=db,
-                    user_id=user_id,
-                    document_id=document_id,
-                    workspace_id=workspace_id,
+                retrieved_chunks = (
+                    retrieval_service.retrieve_document_chunks(
+                        db=db,
+                        user_id=user_id,
+                        document_id=document_id,
+                        workspace_id=workspace_id,
+                    )
                 )
             else:
                 retrieved_chunks = retrieval_service.retrieve(
@@ -685,7 +752,9 @@ source reference numbers. If the evidence is insufficient, say so.
 
         yield "stage", {
             "stage": "sources",
-            "message": f"Found {len(retrieved_chunks)} relevant source chunks.",
+            "message": (
+                f"Found {len(retrieved_chunks)} relevant source chunks."
+            ),
             "source_count": len(retrieved_chunks),
         }
 
@@ -695,7 +764,9 @@ source reference numbers. If the evidence is insufficient, say so.
                 "selected document scope to answer your question. "
                 "Please check that the document has finished processing."
             )
+
             tokens = (answer,)
+
         elif document_wide:
             yield "stage", {
                 "stage": "analyzing",
@@ -705,21 +776,24 @@ source reference numbers. If the evidence is insufficient, say so.
                 ),
                 "source_count": len(retrieved_chunks),
             }
-            # Keep the existing complete-coverage extraction/compression
-            # workflow. Only the final user-facing answer is streamed.
+
+            # Preserve the existing document-wide analysis workflow.
             final_answer_prompt = self._build_document_wide_final_prompts(
                 question,
                 retrieved_chunks,
             )
+
             yield "stage", {
                 "stage": "generating",
                 "message": "Writing the consolidated answer…",
             }
+
             tokens = ollama_service.stream_response(
                 system_prompt=final_answer_prompt[0],
                 user_prompt=final_answer_prompt[1],
                 num_predict=self.FINAL_DOCUMENT_NUM_PREDICT,
             )
+
         else:
             system_prompt = """
 You are DocSpace, a professional AI assistant that answers questions
@@ -728,6 +802,7 @@ Do not invent facts. Cite supporting sources as [1], [2], etc., and only
 use reference numbers present in the context. If evidence is insufficient,
 say so clearly. Return only the final answer.
 """
+
             user_prompt = f"""
 DOCUMENT CONTEXT:
 {self._build_source_context(retrieved_chunks)}
@@ -737,31 +812,57 @@ USER QUESTION:
 
 Answer clearly and cite supporting statements using the source numbers.
 """
+
             yield "stage", {
                 "stage": "generating",
                 "message": "Generating an answer from your sources…",
             }
+
             tokens = ollama_service.stream_response(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 num_predict=self.NORMAL_ANSWER_NUM_PREDICT,
             )
 
+        # ---------------------------------------------------------
+        # PII PROTECTION FOR STREAMING RESPONSES
+        #
+        # Do not yield raw provider tokens. Buffer the complete
+        # answer, sanitize it, then send the sanitized answer.
+        # ---------------------------------------------------------
+
         answer_parts = []
+
         try:
             for token in tokens:
                 if token:
                     answer_parts.append(token)
-                    yield "token", {"text": token}
+
         finally:
-            # Closing the chat generator closes HTTPX's provider stream too.
+            # Close the provider stream and release its connection.
             close_stream = getattr(tokens, "close", None)
+
             if callable(close_stream):
                 close_stream()
 
         answer = "".join(answer_parts).strip()
+
         if not answer:
-            raise RuntimeError("The AI provider returned an empty response.")
+            raise RuntimeError(
+                "The AI provider returned an empty response."
+            )
+
+        # Sanitize before streaming or persistence.
+        answer = self._sanitize_text(answer)
+
+        if not answer:
+            raise RuntimeError(
+                "The AI provider returned an empty response "
+                "after sanitization."
+            )
+
+        # Only sanitized content reaches the frontend.
+        yield "token", {"text": answer}
 
         yield "stage", {
             "stage": "finalizing",
@@ -778,6 +879,7 @@ Answer clearly and cite supporting statements using the source numbers.
                 )
                 .first()
             )
+
             if conversation is None:
                 raise PermissionError("Conversation not found.")
 
@@ -786,14 +888,18 @@ Answer clearly and cite supporting statements using the source numbers.
                 role="assistant",
                 content=answer,
             )
+
             db.add(assistant_message)
             db.flush()
 
             seen_ids = set()
+
             for chunk in retrieved_chunks:
                 if chunk.chunk_id in seen_ids:
                     continue
+
                 seen_ids.add(chunk.chunk_id)
+
                 db.add(
                     MessageCitation(
                         message_id=assistant_message.id,
@@ -815,7 +921,7 @@ Answer clearly and cite supporting statements using the source numbers.
                     {
                         "chunk_id": str(chunk.chunk_id),
                         "document_id": str(chunk.document_id),
-                        "filename": chunk.filename,
+                        "filename": self._sanitize_filename(chunk.filename),
                         "chunk_index": chunk.chunk_index,
                         "page_start": chunk.page_start,
                         "page_end": chunk.page_end,
@@ -836,8 +942,14 @@ Answer clearly and cite supporting statements using the source numbers.
         question: str,
         chunks: list[RetrievalResult],
     ) -> tuple[str, str]:
-        """Run existing document coverage analysis and prepare final synthesis."""
+        """
+        Run document coverage analysis and prepare final synthesis.
+
+        Retrieved document content is sanitized by _format_source().
+        """
+
         document_batches = self._build_document_batches(chunks)
+
         if not document_batches:
             return (
                 "You are DocSpace. Explain that no readable content was found.",
@@ -850,22 +962,32 @@ Extract concise evidence notes from the supplied excerpts. Use only
 provided information, preserve source references exactly, do not invent
 topics, and return structured coverage notes without narration.
 """
+
         notes = []
-        for batch_index, batch in enumerate(document_batches, start=1):
+
+        for batch_index, batch in enumerate(
+            document_batches,
+            start=1,
+        ):
             prompt = (
                 f"USER REQUEST:\n{question}\n"
                 f"DOCUMENT BATCH {batch_index} OF {len(document_batches)}:\n"
                 f"{batch}\nExtract distinct supported findings and preserve "
                 "all source references."
             )
+
             extracted = ollama_service.generate_response(
                 system_prompt=extraction_system_prompt,
                 user_prompt=prompt,
                 num_predict=self.EXTRACTION_NUM_PREDICT,
             )
-            notes.append(f"DOCUMENT COVERAGE BATCH {batch_index}:\n{extracted}")
+
+            notes.append(
+                f"DOCUMENT COVERAGE BATCH {batch_index}:\n{extracted}"
+            )
 
         notes = self._compress_coverage_notes(question, notes)
+
         return (
             """
 You are DocSpace, a professional document analysis assistant.
