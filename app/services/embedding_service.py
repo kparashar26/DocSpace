@@ -1,5 +1,6 @@
 
 import logging
+import time
 from threading import Lock
 
 import httpx
@@ -7,7 +8,6 @@ import httpx
 from app.core.config import settings
 
 
-# Create a logger for communication with the embedding service.
 logger = logging.getLogger(__name__)
 
 
@@ -15,65 +15,41 @@ class EmbeddingService:
     """
     HTTP client for the dedicated DocSpace BGE-M3 embedding service.
 
-    The main API workers do not load BGE-M3 themselves.
-
-    Instead, they send embedding requests to the dedicated
-    embedding service and receive the generated vectors.
+    Main API workers send embedding requests to the dedicated service
+    instead of loading BGE-M3 independently.
     """
 
     def __init__(self):
-        # Remove a trailing slash to build consistent endpoint URLs.
         self.base_url = settings.EMBEDDING_SERVICE_URL.rstrip("/")
-
-        # Internal API key used to authenticate embedding requests.
         self.api_key = settings.EMBEDDING_SERVICE_API_KEY
-
-        # Maximum time allowed for an embedding request.
         self.timeout = settings.EMBEDDING_SERVICE_TIMEOUT_SECONDS
 
-        # HTTP client is created lazily.
-        # This avoids opening network connections before Gunicorn forks.
         self._client = None
-
-        # Protect lazy client creation if multiple API threads call it.
         self._client_lock = Lock()
 
     def _get_client(self) -> httpx.Client:
         """Create and reuse one HTTP client per API worker."""
 
         if self._client is None:
-
             with self._client_lock:
-
-                # Check again after acquiring the lock.
                 if self._client is None:
-
                     self._client = httpx.Client(
                         base_url=self.base_url,
                         timeout=httpx.Timeout(self.timeout),
-                        headers={
-                            "X-API-Key": self.api_key,
-                        },
+                        headers={"X-API-Key": self.api_key},
                     )
 
         return self._client
 
     def health_check(self) -> None:
-        """
-        Verify that the dedicated embedding service is reachable
-        and that its BGE-M3 model has loaded successfully.
-        """
+        """Verify that the embedding service and BGE-M3 are ready."""
 
         try:
-            # Request the embedding service health endpoint.
             response = self._get_client().get("/health")
-
-            # Raise an exception for unsuccessful HTTP responses.
             response.raise_for_status()
 
             health_data = response.json()
 
-            # Confirm that the service and model are both ready.
             if (
                 health_data.get("status") != "ok"
                 or health_data.get("model_loaded") is not True
@@ -83,9 +59,7 @@ class EmbeddingService:
                     "is not ready."
                 )
 
-            logger.info(
-                "Embedding service health check successful."
-            )
+            logger.info("Embedding service health check successful.")
 
         except httpx.HTTPError as exc:
             logger.exception(
@@ -101,22 +75,18 @@ class EmbeddingService:
         texts: list[str],
         include_sparse: bool = False,
     ) -> dict:
-        """
-        Send an embedding request to the dedicated service.
+        """Request and validate embeddings from the dedicated service."""
 
-        The response is validated before being returned to
-        the existing DocSpace services.
-        """
-
-        # Avoid an unnecessary HTTP request for empty input.
         if not texts:
             return {
                 "dense_vectors": [],
                 "sparse_vectors": [] if include_sparse else None,
             }
 
+        started_at = time.perf_counter()
+        outcome = "failed"
+
         try:
-            # Send the text and requested embedding type.
             response = self._get_client().post(
                 "/embeddings",
                 json={
@@ -125,16 +95,11 @@ class EmbeddingService:
                 },
             )
 
-            # Raise an exception if the embedding service returns an error.
             response.raise_for_status()
-
-            # Convert the JSON response into a Python dictionary.
             result = response.json()
 
-            # Read the returned dense vectors.
             dense_vectors = result.get("dense_vectors")
 
-            # Ensure one dense vector exists for every input text.
             if (
                 not isinstance(dense_vectors, list)
                 or len(dense_vectors) != len(texts)
@@ -144,9 +109,7 @@ class EmbeddingService:
                     "number of dense vectors."
                 )
 
-            # Validate dense vector dimensions.
             for vector in dense_vectors:
-
                 if (
                     not isinstance(vector, list)
                     or len(vector) != 1024
@@ -156,12 +119,9 @@ class EmbeddingService:
                         "with an invalid dimension."
                     )
 
-            # Read sparse vectors when they were requested.
             sparse_vectors = result.get("sparse_vectors")
 
             if include_sparse:
-
-                # Ensure one sparse vector exists for every input text.
                 if (
                     not isinstance(sparse_vectors, list)
                     or len(sparse_vectors) != len(texts)
@@ -171,18 +131,14 @@ class EmbeddingService:
                         "number of sparse vectors."
                     )
 
-                # Validate the sparse vector structure.
                 for sparse_vector in sparse_vectors:
-
                     if (
                         not isinstance(sparse_vector, dict)
                         or not isinstance(
-                            sparse_vector.get("indices"),
-                            list,
+                            sparse_vector.get("indices"), list
                         )
                         or not isinstance(
-                            sparse_vector.get("values"),
-                            list,
+                            sparse_vector.get("values"), list
                         )
                         or len(sparse_vector["indices"])
                         != len(sparse_vector["values"])
@@ -191,6 +147,8 @@ class EmbeddingService:
                             "Embedding service returned an invalid "
                             "sparse vector."
                         )
+
+            outcome = "success"
 
             return {
                 "dense_vectors": dense_vectors,
@@ -208,7 +166,6 @@ class EmbeddingService:
             ) from exc
 
         except httpx.RequestError as exc:
-            # This includes connection errors and request timeouts.
             logger.exception(
                 "Could not complete the embedding service request."
             )
@@ -216,6 +173,17 @@ class EmbeddingService:
             raise RuntimeError(
                 "Could not communicate with the embedding service."
             ) from exc
+
+        finally:
+            logger.info(
+                "Embedding client metrics: operation=embeddings "
+                "outcome=%s elapsed_ms=%.2f input_count=%d "
+                "include_sparse=%s",
+                outcome,
+                (time.perf_counter() - started_at) * 1000,
+                len(texts),
+                include_sparse,
+            )
 
     def embed_documents(
         self,
@@ -234,19 +202,13 @@ class EmbeddingService:
         """Generate a dense embedding for a search question."""
 
         embeddings = self.embed_documents([text])
-
         return embeddings[0]
 
     def embed_documents_with_sparse(
         self,
         texts: list[str],
     ) -> list[dict]:
-        """
-        Generate dense and sparse embeddings for document chunks.
-
-        The returned structure remains compatible with the existing
-        document and vector-indexing services.
-        """
+        """Generate dense and sparse embeddings for document chunks."""
 
         result = self._generate_embeddings(
             texts,
@@ -256,7 +218,6 @@ class EmbeddingService:
         dense_vectors = result["dense_vectors"]
         sparse_vectors = result["sparse_vectors"]
 
-        # Combine the dense and sparse representations for each text.
         return [
             {
                 "dense": dense_vector,
@@ -272,24 +233,20 @@ class EmbeddingService:
         """Generate dense and sparse embeddings for a search question."""
 
         embeddings = self.embed_documents_with_sparse([text])
-
         return embeddings[0]
 
-
-    
     def rerank(
         self,
         query: str,
         passages: list[str],
     ) -> list[float]:
-        """
-        Ask the dedicated embedding service to rerank passages.
-
-        The API workers do not load the reranker model themselves.
-        """
+        """Request cross-encoder reranking from the embedding service."""
 
         if not passages:
             return []
+
+        started_at = time.perf_counter()
+        outcome = "failed"
 
         try:
             response = self._get_client().post(
@@ -326,6 +283,7 @@ class EmbeddingService:
 
                 validated_scores.append(float(score))
 
+            outcome = "success"
             return validated_scores
 
         except httpx.HTTPStatusError as exc:
@@ -347,24 +305,24 @@ class EmbeddingService:
                 "Reranking service is unavailable."
             ) from exc
 
+        finally:
+            logger.info(
+                "Embedding client metrics: operation=rerank "
+                "outcome=%s elapsed_ms=%.2f passage_count=%d",
+                outcome,
+                (time.perf_counter() - started_at) * 1000,
+                len(passages),
+            )
 
     def close(self) -> None:
-        """
-        Close the HTTP client when an API worker shuts down.
-
-        The actual BGE-M3 model is managed by the separate
-        embedding service process.
-        """
+        """Close the HTTP client when an API worker shuts down."""
 
         if self._client is not None:
-
             with self._client_lock:
-
                 if self._client is not None:
                     self._client.close()
                     self._client = None
 
 
-# Create one lightweight HTTP client service instance per API process.
-# This does not load BGE-M3.
+# One lightweight HTTP client instance per API process.
 embedding_service = EmbeddingService()

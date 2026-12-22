@@ -10,10 +10,21 @@ Supported providers:
 Provider errors are intentionally sanitized. Raw HTTP response bodies
 and provider error messages must never be written to application logs
 or exposed through application exceptions.
+
+Performance instrumentation:
+- Total generation duration
+- Time to first generated content for streaming requests
+- Prompt character counts
+- Generated output character counts
+
+IMPORTANT:
+Never log prompts, generated responses, document contents, PII,
+API credentials, or raw provider response bodies.
 """
 
 import json
 import logging
+import time
 
 import httpx
 
@@ -101,6 +112,53 @@ class OllamaService:
         )
 
         return max(64, min(int(requested_limit), 4096))
+
+    def _log_generation_metrics(
+        self,
+        *,
+        started_at: float,
+        system_prompt: str,
+        user_prompt: str,
+        output_chars: int,
+        token_limit: int,
+        outcome: str,
+        first_token_at: float | None = None,
+    ) -> None:
+        """
+        Log safe LLM performance metadata.
+
+        No prompt or response content is logged.
+        """
+
+        total_ms = (time.perf_counter() - started_at) * 1000
+
+        first_token_ms = (
+            (first_token_at - started_at) * 1000
+            if first_token_at is not None
+            else None
+        )
+
+        logger.info(
+            (
+                "LLM performance | provider=%s | model=%s | "
+                "outcome=%s | total_ms=%.2f | first_token_ms=%s | "
+                "system_prompt_chars=%s | user_prompt_chars=%s | "
+                "output_chars=%s | token_limit=%s"
+            ),
+            self.provider,
+            self.model,
+            outcome,
+            total_ms,
+            (
+                f"{first_token_ms:.2f}"
+                if first_token_ms is not None
+                else "not_available"
+            ),
+            len(system_prompt),
+            len(user_prompt),
+            output_chars,
+            token_limit,
+        )
 
     def _generate_ollama(
         self,
@@ -237,8 +295,6 @@ class OllamaService:
         except httpx.HTTPStatusError as exc:
             status_code = response.status_code
 
-            # Log only the HTTP status. Do not log response.text,
-            # response.json(), request bodies, or provider error details.
             logger.error(
                 "LLM provider HTTP error. HTTP status=%s",
                 status_code,
@@ -289,23 +345,30 @@ class OllamaService:
         """Generate a response from the configured LLM provider."""
 
         token_limit = self._effective_token_limit(num_predict)
+        started_at = time.perf_counter()
+        output_chars = 0
+        outcome = "failed"
 
         try:
             if self.provider == "cloudflare":
-                return self._generate_cloudflare(
+                content = self._generate_cloudflare(
+                    system_prompt,
+                    user_prompt,
+                    token_limit,
+                )
+            else:
+                content = self._generate_ollama(
                     system_prompt,
                     user_prompt,
                     token_limit,
                 )
 
-            return self._generate_ollama(
-                system_prompt,
-                user_prompt,
-                token_limit,
-            )
+            output_chars = len(content)
+            outcome = "completed"
+
+            return content
 
         except LLMError as exc:
-            # LLMError messages in this service are controlled and generic.
             logger.error(
                 "LLM generation failed. Provider=%s, Model=%s, Error=%s",
                 self.provider,
@@ -326,7 +389,6 @@ class OllamaService:
             ) from exc
 
         except httpx.RequestError as exc:
-            # Do not log exception text because it may contain request URLs.
             logger.error(
                 "Could not connect to LLM provider. Provider=%s",
                 self.provider,
@@ -338,7 +400,6 @@ class OllamaService:
             ) from exc
 
         except (ValueError, KeyError, TypeError) as exc:
-            # Avoid logging exception details or response content.
             logger.error(
                 "Invalid response received from LLM provider. Provider=%s",
                 self.provider,
@@ -347,6 +408,16 @@ class OllamaService:
             raise LLMError(
                 "The LLM provider returned an invalid response."
             ) from exc
+
+        finally:
+            self._log_generation_metrics(
+                started_at=started_at,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                output_chars=output_chars,
+                token_limit=token_limit,
+                outcome=outcome,
+            )
 
     def _stream_ollama(
         self,
@@ -399,8 +470,6 @@ class OllamaService:
         ) as response:
 
             if response.status_code >= 400:
-                # Consume the body for connection handling only.
-                # Never decode, log, or expose its contents.
                 response.read()
                 self._raise_for_status(response)
 
@@ -417,7 +486,6 @@ class OllamaService:
                     ) from exc
 
                 if item.get("error"):
-                    # Provider error details may contain sensitive data.
                     raise LLMError(
                         "The Ollama provider returned a streaming error."
                     )
@@ -491,7 +559,6 @@ class OllamaService:
                     ) from exc
 
                 if item.get("error"):
-                    # Do not propagate raw provider error messages.
                     raise LLMError(
                         "Cloudflare returned a streaming error."
                     )
@@ -516,31 +583,53 @@ class OllamaService:
         """
         Stream final answer text from the configured provider.
 
+        Measures:
+        - Total stream duration
+        - Time to first generated content
+        - Generated character count
+
         The caller owns cancellation by closing this generator. The HTTPX
         context manager then closes the provider response immediately.
         """
 
         token_limit = self._effective_token_limit(num_predict)
 
+        started_at = time.perf_counter()
+        first_token_at = None
+        output_chars = 0
+        outcome = "interrupted"
+
         try:
             if self.provider == "cloudflare":
-                yield from self._stream_cloudflare(
+                stream = self._stream_cloudflare(
+                    system_prompt,
+                    user_prompt,
+                    token_limit,
+                )
+            else:
+                stream = self._stream_ollama(
                     system_prompt,
                     user_prompt,
                     token_limit,
                 )
 
-            else:
-                yield from self._stream_ollama(
-                    system_prompt,
-                    user_prompt,
-                    token_limit,
-                )
+            for chunk in stream:
+                if chunk:
+                    if first_token_at is None:
+                        first_token_at = time.perf_counter()
+
+                    output_chars += len(chunk)
+                    yield chunk
+
+            outcome = "completed"
 
         except LLMError:
+            outcome = "failed"
             raise
 
         except httpx.TimeoutException as exc:
+            outcome = "failed"
+
             logger.error(
                 "LLM stream timed out. Provider=%s, Timeout=%s seconds",
                 self.provider,
@@ -552,6 +641,8 @@ class OllamaService:
             ) from exc
 
         except httpx.RequestError as exc:
+            outcome = "failed"
+
             logger.error(
                 "LLM streaming connection failed. Provider=%s",
                 self.provider,
@@ -562,6 +653,8 @@ class OllamaService:
             ) from exc
 
         except (ValueError, KeyError, TypeError) as exc:
+            outcome = "failed"
+
             logger.error(
                 "Invalid LLM streaming response. Provider=%s",
                 self.provider,
@@ -570,6 +663,17 @@ class OllamaService:
             raise LLMError(
                 "The LLM provider returned an invalid streaming response."
             ) from exc
+
+        finally:
+            self._log_generation_metrics(
+                started_at=started_at,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                output_chars=output_chars,
+                token_limit=token_limit,
+                outcome=outcome,
+                first_token_at=first_token_at,
+            )
 
     def close(self) -> None:
         """Close the reusable HTTP connection pool during app shutdown."""

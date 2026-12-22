@@ -1,6 +1,7 @@
 
 import logging
 import secrets
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
@@ -47,14 +48,10 @@ class RerankResponse(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """
-    Initialize telemetry and load BGE-M3 before accepting requests.
-    Shut down telemetry gracefully when the service stops.
-    """
+    """Initialize telemetry and load BGE-M3 before accepting requests."""
 
     logger.info("Starting DocSpace embedding service.")
 
-    # Keep references to the providers so they can be shut down.
     tracer_provider, meter_provider = configure_service_telemetry(
         service_name="docspace-embedding",
         app=app,
@@ -132,6 +129,9 @@ def generate_embeddings(
 
     verify_api_key(x_api_key)
 
+    started_at = time.perf_counter()
+    outcome = "failed"
+
     try:
         bge_model_service._validate_texts(request.texts)
 
@@ -142,7 +142,7 @@ def generate_embeddings(
                 )
             )
 
-            return EmbeddingResponse(
+            response = EmbeddingResponse(
                 dense_vectors=[
                     item["dense"] for item in embeddings
                 ],
@@ -152,12 +152,16 @@ def generate_embeddings(
                 ],
             )
 
-        return EmbeddingResponse(
-            dense_vectors=bge_model_service.embed_documents(
-                request.texts
-            ),
-            sparse_vectors=None,
-        )
+        else:
+            response = EmbeddingResponse(
+                dense_vectors=bge_model_service.embed_documents(
+                    request.texts
+                ),
+                sparse_vectors=None,
+            )
+
+        outcome = "success"
+        return response
 
     except ValueError as exc:
         raise HTTPException(
@@ -172,6 +176,17 @@ def generate_embeddings(
             status_code=500,
             detail="Embedding generation failed.",
         ) from exc
+
+    finally:
+        logger.info(
+            "Embedding server metrics: operation=embeddings "
+            "outcome=%s elapsed_ms=%.2f input_count=%d "
+            "include_sparse=%s",
+            outcome,
+            (time.perf_counter() - started_at) * 1000,
+            len(request.texts),
+            request.include_sparse,
+        )
 
 
 @app.post(
@@ -190,12 +205,16 @@ def rerank_passages(
 
     verify_api_key(x_api_key)
 
+    started_at = time.perf_counter()
+    outcome = "failed"
+
     try:
         scores = bge_model_service.rerank(
             query=request.query,
             passages=request.passages,
         )
 
+        outcome = "success"
         return RerankResponse(scores=scores)
 
     except ValueError as exc:
@@ -211,3 +230,12 @@ def rerank_passages(
             status_code=500,
             detail="Reranking failed.",
         ) from exc
+
+    finally:
+        logger.info(
+            "Embedding server metrics: operation=rerank "
+            "outcome=%s elapsed_ms=%.2f passage_count=%d",
+            outcome,
+            (time.perf_counter() - started_at) * 1000,
+            len(request.passages),
+        )
