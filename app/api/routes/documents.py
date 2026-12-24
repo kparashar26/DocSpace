@@ -1,10 +1,11 @@
-
+﻿
 from io import BytesIO
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID
 import zipfile
+import logging
 
 from fastapi import (
     APIRouter,
@@ -33,6 +34,8 @@ from app.services.storage_service import (
 )
 from app.services.qdrant_service import qdrant_service
 from opentelemetry.propagate import inject
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(

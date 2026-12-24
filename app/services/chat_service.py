@@ -1,7 +1,10 @@
+
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from uuid import UUID
+import sys
 
 from sqlalchemy.orm import Session
 
@@ -18,7 +21,19 @@ from app.services.retrieval_service import (
 
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+logger.propagate = False
 
+# Send chat performance logs directly to Docker stdout.
+if not logger.handlers:
+    chat_log_handler = logging.StreamHandler(sys.stdout)
+    chat_log_handler.setLevel(logging.INFO)
+    chat_log_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s"
+        )
+    )
+    logger.addHandler(chat_log_handler)
 
 class ChatService:
     """
@@ -36,6 +51,14 @@ class ChatService:
     - Sanitize filenames before LLM processing and citation delivery.
     - Sanitize generated answers before persistence or delivery.
     - Never stream raw LLM output to the frontend.
+
+    Performance monitoring:
+    - Measure question sanitization.
+    - Measure retrieval.
+    - Measure source preparation and document batching.
+    - Measure extraction and compression requests.
+    - Measure document-wide prompt preparation.
+    - Measure first sanitized response chunk and stream sanitization.
     """
 
     # Keep each extraction prompt within a controlled context budget.
@@ -171,8 +194,9 @@ class ChatService:
     def _build_source_context(
         chunks: list[RetrievalResult],
     ) -> str:
-        """Build a numbered context block for normal retrieval."""
+        """Build a numbered context block and measure preparation time."""
 
+        started_at = time.perf_counter()
         sections = []
 
         for index, chunk in enumerate(chunks, start=1):
@@ -183,7 +207,17 @@ class ChatService:
                 )
             )
 
-        return "\n".join(sections)
+        context = "\n".join(sections)
+
+        logger.info(
+            "CHAT_PERF normal_source_preparation "
+            "elapsed_ms=%.2f chunks=%s context_chars=%s",
+            (time.perf_counter() - started_at) * 1000,
+            len(chunks),
+            len(context),
+        )
+
+        return context
 
     def _build_document_batches(
         self,
@@ -196,12 +230,17 @@ class ChatService:
         remain stable across all segments and batches.
         """
 
+        started_at = time.perf_counter()
+
         batches: list[str] = []
         current_parts: list[str] = []
         current_size = 0
+        total_segments = 0
+        total_source_chars = 0
 
         for reference_number, chunk in enumerate(chunks, start=1):
             source_text = chunk.text
+            total_source_chars += len(source_text)
 
             # Split a very large chunk while retaining its original citation.
             segments = [
@@ -217,6 +256,8 @@ class ChatService:
                 continue
 
             for segment_number, segment in enumerate(segments, start=1):
+                total_segments += 1
+
                 formatted_source = self._format_source(
                     chunk=chunk,
                     reference_number=reference_number,
@@ -241,6 +282,16 @@ class ChatService:
 
         if current_parts:
             batches.append("\n".join(current_parts))
+
+        logger.info(
+            "CHAT_PERF document_batch_preparation "
+            "elapsed_ms=%.2f chunks=%s segments=%s batches=%s source_chars=%s",
+            (time.perf_counter() - started_at) * 1000,
+            len(chunks),
+            total_segments,
+            len(batches),
+            total_source_chars,
+        )
 
         return batches
 
@@ -285,6 +336,8 @@ class ChatService:
         Source references must remain unchanged.
         """
 
+        compression_started_at = time.perf_counter()
+
         compression_system_prompt = """
 You are DocSpace, a document evidence compression assistant.
 
@@ -302,6 +355,7 @@ Return concise, structured evidence notes only.
 
         current_notes = coverage_notes
         compression_round = 0
+        total_compression_calls = 0
 
         while (
             len("\n\n".join(current_notes))
@@ -340,10 +394,26 @@ Preserve all distinct findings and source references.
 Return compact evidence notes, not a final conversational answer.
 """
 
+                call_started_at = time.perf_counter()
+
                 compressed = ollama_service.generate_response(
                     system_prompt=compression_system_prompt,
                     user_prompt=prompt,
                     num_predict=self.COMPRESSION_NUM_PREDICT,
+                )
+
+                total_compression_calls += 1
+
+                logger.info(
+                    "CHAT_PERF document_compression "
+                    "round=%s group=%s total_groups=%s elapsed_ms=%.2f "
+                    "input_chars=%s output_chars=%s",
+                    compression_round,
+                    group_index,
+                    len(groups),
+                    (time.perf_counter() - call_started_at) * 1000,
+                    len(group),
+                    len(compressed or ""),
                 )
 
                 compressed_notes.append(
@@ -352,6 +422,14 @@ Return compact evidence notes, not a final conversational answer.
                 )
 
             current_notes = compressed_notes
+
+        logger.info(
+            "CHAT_PERF document_compression_total "
+            "elapsed_ms=%.2f calls=%s rounds=%s",
+            (time.perf_counter() - compression_started_at) * 1000,
+            total_compression_calls,
+            compression_round,
+        )
 
         return current_notes
 
@@ -415,10 +493,23 @@ Preserve every source reference exactly.
 Do not add information from outside the excerpts.
 """
 
+            batch_started_at = time.perf_counter()
+
             notes = ollama_service.generate_response(
                 system_prompt=extraction_system_prompt,
                 user_prompt=batch_prompt,
                 num_predict=self.EXTRACTION_NUM_PREDICT,
+            )
+
+            logger.info(
+                "CHAT_PERF legacy_document_extraction "
+                "batch=%s total_batches=%s elapsed_ms=%.2f "
+                "prompt_chars=%s output_chars=%s",
+                batch_index,
+                total_batches,
+                (time.perf_counter() - batch_started_at) * 1000,
+                len(batch_prompt),
+                len(notes or ""),
             )
 
             coverage_notes.append(
@@ -656,6 +747,79 @@ source reference numbers. If the evidence is insufficient, say so.
             )
             raise
 
+    @staticmethod
+    def _iter_sanitized_stream_chunks(tokens):
+        """
+        Buffer provider output until a sentence boundary is available.
+
+        Only sanitized text is yielded. The final incomplete sentence is
+        also sanitized before it is released.
+        """
+
+        buffer = ""
+        sanitize_calls = 0
+        sanitize_seconds = 0.0
+        sanitized_chars = 0
+
+        # A boundary requires punctuation followed by whitespace, or a
+        # paragraph break. This avoids splitting email addresses at dots.
+        boundary_pattern = re.compile(
+            r"""(?<=[.!?])["')\]]*\s+|\n{2,}"""
+        )
+
+        def sanitize_and_measure(raw_chunk):
+            nonlocal sanitize_calls
+            nonlocal sanitize_seconds
+            nonlocal sanitized_chars
+
+            started_at = time.perf_counter()
+            safe_chunk = ChatService._sanitize_text(raw_chunk)
+
+            sanitize_seconds += time.perf_counter() - started_at
+            sanitize_calls += 1
+
+            if safe_chunk:
+                sanitized_chars += len(safe_chunk)
+
+            return safe_chunk
+
+        try:
+            for token in tokens:
+                if not token:
+                    continue
+
+                buffer += token
+
+                while True:
+                    boundary = boundary_pattern.search(buffer)
+
+                    if boundary is None:
+                        break
+
+                    raw_chunk = buffer[:boundary.end()]
+                    buffer = buffer[boundary.end():]
+
+                    safe_chunk = sanitize_and_measure(raw_chunk)
+
+                    if safe_chunk:
+                        yield safe_chunk
+
+            # Sanitize the remaining text before releasing it.
+            if buffer:
+                safe_chunk = sanitize_and_measure(buffer)
+
+                if safe_chunk:
+                    yield safe_chunk
+
+        finally:
+            logger.info(
+                "CHAT_PERF stream_sanitization "
+                "calls=%s elapsed_ms=%.2f sanitized_chars=%s",
+                sanitize_calls,
+                sanitize_seconds * 1000,
+                sanitized_chars,
+            )
+
     def stream_message(
         self,
         conversation_id: UUID,
@@ -663,7 +827,13 @@ source reference numbers. If the evidence is insufficient, say so.
         question: str,
         workspace_id: UUID | None = None,
         limit: int = 5,
-    ):
+    ):  
+        print(
+        "CHAT_PERF_DIAGNOSTIC: stream_message entered",
+        flush=True,
+    )
+
+    # Keep all your existing code below this point unchanged.
         """
         Stream a chat turn as (event_name, JSON-ready payload) pairs.
 
@@ -680,7 +850,14 @@ source reference numbers. If the evidence is insufficient, say so.
             raise ValueError("Question cannot be empty.")
 
         # Sanitize before persistence, classification and retrieval.
+        sanitize_started_at = time.perf_counter()
         question = self._sanitize_text(question.strip())
+
+        logger.info(
+            "CHAT_PERF question_sanitization elapsed_ms=%.2f question_chars=%s",
+            (time.perf_counter() - sanitize_started_at) * 1000,
+            len(question),
+        )
 
         if not question:
             raise ValueError("Question cannot be empty.")
@@ -730,6 +907,8 @@ source reference numbers. If the evidence is insufficient, say so.
 
         document_wide = self._is_document_wide_question(question)
 
+        retrieval_started_at = time.perf_counter()
+
         with SessionLocal() as db:
             if document_wide:
                 retrieved_chunks = (
@@ -749,6 +928,13 @@ source reference numbers. If the evidence is insufficient, say so.
                     workspace_id=workspace_id,
                     limit=limit,
                 )
+
+        logger.info(
+            "CHAT_PERF retrieval elapsed_ms=%.2f document_wide=%s chunks=%s",
+            (time.perf_counter() - retrieval_started_at) * 1000,
+            document_wide,
+            len(retrieved_chunks),
+        )
 
         yield "stage", {
             "stage": "sources",
@@ -778,9 +964,18 @@ source reference numbers. If the evidence is insufficient, say so.
             }
 
             # Preserve the existing document-wide analysis workflow.
+            prompt_started_at = time.perf_counter()
+
             final_answer_prompt = self._build_document_wide_final_prompts(
                 question,
                 retrieved_chunks,
+            )
+
+            logger.info(
+                "CHAT_PERF document_wide_prompt_preparation "
+                "elapsed_ms=%.2f chunks=%s",
+                (time.perf_counter() - prompt_started_at) * 1000,
+                len(retrieved_chunks),
             )
 
             yield "stage", {
@@ -803,9 +998,11 @@ use reference numbers present in the context. If evidence is insufficient,
 say so clearly. Return only the final answer.
 """
 
+            source_context = self._build_source_context(retrieved_chunks)
+
             user_prompt = f"""
 DOCUMENT CONTEXT:
-{self._build_source_context(retrieved_chunks)}
+{source_context}
 
 USER QUESTION:
 {question}
@@ -825,44 +1022,50 @@ Answer clearly and cite supporting statements using the source numbers.
             )
 
         # ---------------------------------------------------------
-        # PII PROTECTION FOR STREAMING RESPONSES
+        # PII-SAFE PROGRESSIVE STREAMING
         #
-        # Do not yield raw provider tokens. Buffer the complete
-        # answer, sanitize it, then send the sanitized answer.
+        # Never send raw provider tokens to the frontend.
+        # Release only sentence-sized, sanitized chunks.
+        # Persist exactly the sanitized text that was streamed.
         # ---------------------------------------------------------
 
         answer_parts = []
+        stream_started_at = time.perf_counter()
+        first_chunk_logged = False
 
         try:
-            for token in tokens:
-                if token:
-                    answer_parts.append(token)
+            for safe_chunk in self._iter_sanitized_stream_chunks(tokens):
+                if not first_chunk_logged:
+                    logger.info(
+                        "CHAT_PERF first_safe_chunk elapsed_ms=%.2f",
+                        (time.perf_counter() - stream_started_at) * 1000,
+                    )
+                    first_chunk_logged = True
+
+                answer_parts.append(safe_chunk)
+
+                # Only sanitized content reaches the frontend.
+                yield "token", {"text": safe_chunk}
 
         finally:
+            logger.info(
+                "CHAT_PERF answer_stream elapsed_ms=%.2f",
+                (time.perf_counter() - stream_started_at) * 1000,
+            )
+
             # Close the provider stream and release its connection.
             close_stream = getattr(tokens, "close", None)
 
             if callable(close_stream):
                 close_stream()
 
-        answer = "".join(answer_parts).strip()
+        answer = "".join(answer_parts)
 
-        if not answer:
-            raise RuntimeError(
-                "The AI provider returned an empty response."
-            )
-
-        # Sanitize before streaming or persistence.
-        answer = self._sanitize_text(answer)
-
-        if not answer:
+        if not answer.strip():
             raise RuntimeError(
                 "The AI provider returned an empty response "
-                "after sanitization."
+                "or an empty response after sanitization."
             )
-
-        # Only sanitized content reaches the frontend.
-        yield "token", {"text": answer}
 
         yield "stage", {
             "stage": "finalizing",
@@ -976,10 +1179,23 @@ topics, and return structured coverage notes without narration.
                 "all source references."
             )
 
+            batch_started_at = time.perf_counter()
+
             extracted = ollama_service.generate_response(
                 system_prompt=extraction_system_prompt,
                 user_prompt=prompt,
                 num_predict=self.EXTRACTION_NUM_PREDICT,
+            )
+
+            logger.info(
+                "CHAT_PERF document_extraction "
+                "batch=%s total_batches=%s elapsed_ms=%.2f "
+                "prompt_chars=%s output_chars=%s",
+                batch_index,
+                len(document_batches),
+                (time.perf_counter() - batch_started_at) * 1000,
+                len(prompt),
+                len(extracted or ""),
             )
 
             notes.append(
