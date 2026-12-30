@@ -1,5 +1,5 @@
-
 import logging
+import sys
 import time
 from dataclasses import dataclass
 from uuid import UUID
@@ -16,7 +16,19 @@ from app.services.qdrant_service import qdrant_service
 
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+logger.propagate = False
 
+# Send retrieval performance metrics directly to Docker stdout.
+if not logger.handlers:
+    retrieval_log_handler = logging.StreamHandler(sys.stdout)
+    retrieval_log_handler.setLevel(logging.INFO)
+    retrieval_log_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s"
+        )
+    )
+    logger.addHandler(retrieval_log_handler)
 
 @dataclass
 class RetrievalResult:

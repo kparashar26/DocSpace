@@ -2,18 +2,25 @@
 # FastAPI framework for the dedicated embedding service.
 fastapi
 
-# ASGI server. We will run exactly one process for BGE-M3.
+# ASGI server. One process runs BGE-M3 and ONNX reranking.
 uvicorn[standard]
 
-# Application configuration from environment variables.
+# Application configuration.
 pydantic-settings
 
 # Numerical operations and embedding vector validation.
 numpy
 
-# BGE-M3 model implementation.
-# This installs the required model dependencies, including PyTorch.
+# BGE-M3 embedding model and its PyTorch dependencies.
 FlagEmbedding
+
+# ONNX Runtime CPU inference for the INT8 reranker.
+onnxruntime==1.31.1
+
+# ONNX reranker tokenizer.
+transformers>=4.48.3,<5
+huggingface-hub>=0.27,<1.0
+sentencepiece
 
 # OpenTelemetry SDK and OTLP exporters.
 opentelemetry-api

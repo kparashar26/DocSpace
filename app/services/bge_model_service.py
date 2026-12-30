@@ -1,38 +1,67 @@
 
 import logging
+import os
+import time
+from pathlib import Path
 from threading import Lock
 
 import numpy as np
-from FlagEmbedding import BGEM3FlagModel, FlagReranker
+import onnxruntime as ort
+from FlagEmbedding import BGEM3FlagModel
+from huggingface_hub import snapshot_download
+from transformers import AutoTokenizer
 
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+if not logger.handlers:
+    rerank_log_handler = logging.StreamHandler()
+    rerank_log_handler.setLevel(logging.INFO)
+    logger.addHandler(rerank_log_handler)
+
+logger.propagate = False
 
 
 class EmbeddingService:
     """
-    Manage BGE-M3 embeddings and cross-encoder reranking.
+    Manage BGE-M3 embeddings and ONNX cross-encoder reranking.
 
-    Both models run inside the dedicated embedding service process.
-    The reranker loads lazily, only when a reranking request arrives.
+    BGE-M3 continues to use FlagEmbedding/PyTorch.
+    The reranker uses ONNX Runtime CPU with the INT8 model.
+    Both models run inside the dedicated embedding service.
     """
 
     def __init__(
         self,
         model_name: str = "BAAI/bge-m3",
-        reranker_model_name: str = "BAAI/bge-reranker-v2-m3",
+        reranker_model_name: str = (
+            "woxpas-ai/bge-reranker-v2-m3-onnx"
+        ),
         device: str = "cpu",
         batch_size: int = 1,
         max_length: int = 512,
+        reranker_batch_size: int = 128,
+        reranker_max_length: int = 512,
     ):
         self.model_name = model_name
         self.reranker_model_name = reranker_model_name
         self.device = device
+
+        # BGE-M3 embedding configuration.
         self.batch_size = batch_size
         self.max_length = max_length
 
+        # ONNX reranking configuration.
+        self.reranker_batch_size = reranker_batch_size
+        self.reranker_max_length = reranker_max_length
+
         self._model = None
+
+        # ONNX reranker components.
         self._reranker = None
+        self._reranker_tokenizer = None
+        self._reranker_model_directory = None
 
         self.vector_size = 1024
 
@@ -40,7 +69,7 @@ class EmbeddingService:
         self._model_load_lock = Lock()
         self._reranker_load_lock = Lock()
 
-        # Serialize CPU inference to control memory and CPU usage.
+        # Serialize CPU inference to control CPU and memory usage.
         self._inference_lock = Lock()
 
     def _load_model(self) -> None:
@@ -74,7 +103,7 @@ class EmbeddingService:
                 raise
 
     def _load_reranker(self) -> None:
-        """Load the cross-encoder reranker only when needed."""
+        """Download and load the ONNX INT8 reranker once."""
 
         if self._reranker is not None:
             return
@@ -85,25 +114,146 @@ class EmbeddingService:
 
             try:
                 logger.info(
-                    "Loading reranker model: %s",
+                    "Preparing ONNX reranker: %s",
                     self.reranker_model_name,
                 )
 
-                self._reranker = FlagReranker(
-                    self.reranker_model_name,
-                    query_max_length=256,
-                    passage_max_length=512,
-                    use_fp16=False,
-                    devices=[self.device],
+                model_directory = snapshot_download(
+                    repo_id=self.reranker_model_name,
+                    allow_patterns=[
+                        "onnx/model_quantized.onnx",
+                        "*.json",
+                        "*.txt",
+                        "sentencepiece.bpe.model",
+                    ],
                 )
+
+                model_directory = Path(model_directory)
+
+                onnx_model_path = (
+                    model_directory
+                    / "onnx"
+                    / "model_quantized.onnx"
+                )
+
+                if not onnx_model_path.is_file():
+                    raise FileNotFoundError(
+                        "ONNX INT8 model was not found at "
+                        f"{onnx_model_path}"
+                    )
 
                 logger.info(
-                    "Cross-encoder reranker loaded successfully."
+                    "Loading reranker tokenizer from: %s",
+                    model_directory,
+                )
+
+                tokenizer = AutoTokenizer.from_pretrained(
+                    str(model_directory),
+                    use_fast=True,
+                    trust_remote_code=False,
+                )
+
+                if tokenizer.pad_token_id is None:
+                    raise RuntimeError(
+                        "ONNX reranker tokenizer has no pad token."
+                    )
+
+                # ONNX Runtime CPU execution configuration.
+                session_options = ort.SessionOptions()
+
+                session_options.graph_optimization_level = (
+                    ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                )
+
+                session_options.execution_mode = (
+                    ort.ExecutionMode.ORT_SEQUENTIAL
+                )
+
+                # Default to six intra-op threads on this CPU.
+                # Override with RERANKER_ONNX_INTRA_OP_THREADS.
+                intra_op_threads = int(
+                    os.getenv(
+                        "RERANKER_ONNX_INTRA_OP_THREADS",
+                        "6",
+                    )
+                )
+
+                if intra_op_threads < 0:
+                    raise ValueError(
+                        "RERANKER_ONNX_INTRA_OP_THREADS "
+                        "must be zero or greater."
+                    )
+
+                if intra_op_threads > 0:
+                    session_options.intra_op_num_threads = (
+                        intra_op_threads
+                    )
+
+                session_options.inter_op_num_threads = 1
+
+                logger.info(
+                    "Creating ONNX Runtime CPU session: "
+                    "intra_op_threads=%d inter_op_threads=1",
+                    intra_op_threads,
+                )
+
+                session = ort.InferenceSession(
+                    str(onnx_model_path),
+                    sess_options=session_options,
+                    providers=["CPUExecutionProvider"],
+                )
+
+                providers = session.get_providers()
+
+                if "CPUExecutionProvider" not in providers:
+                    raise RuntimeError(
+                        "ONNX Runtime CPUExecutionProvider "
+                        "is not available."
+                    )
+
+                input_names = {
+                    model_input.name
+                    for model_input in session.get_inputs()
+                }
+
+                if not {"input_ids", "attention_mask"}.issubset(
+                    input_names
+                ):
+                    raise RuntimeError(
+                        "Unexpected ONNX model inputs: "
+                        f"{sorted(input_names)}"
+                    )
+
+                if not session.get_outputs():
+                    raise RuntimeError(
+                        "ONNX reranker has no output tensors."
+                    )
+
+                # Assign only after every component loads successfully.
+                self._reranker_tokenizer = tokenizer
+                self._reranker_model_directory = str(
+                    model_directory
+                )
+                self._reranker = session
+
+                logger.info(
+                    "ONNX INT8 reranker loaded successfully. "
+                    "model=%s providers=%s inputs=%s max_length=%d "
+                    "batch_size=%d",
+                    onnx_model_path,
+                    providers,
+                    sorted(input_names),
+                    self.reranker_max_length,
+                    self.reranker_batch_size,
                 )
 
             except Exception:
+                self._reranker = None
+                self._reranker_tokenizer = None
+                self._reranker_model_directory = None
+
                 logger.exception(
-                    "Failed to load the cross-encoder reranker."
+                    "Failed to load the ONNX INT8 reranker."
                 )
                 raise
 
@@ -120,9 +270,12 @@ class EmbeddingService:
 
     @property
     def is_reranker_loaded(self) -> bool:
-        """Check whether the reranker has been loaded."""
+        """Check whether the ONNX reranker is loaded."""
 
-        return self._reranker is not None
+        return (
+            self._reranker is not None
+            and self._reranker_tokenizer is not None
+        )
 
     def _validate_texts(self, texts: list[str]) -> None:
         """Validate embedding inputs."""
@@ -283,6 +436,77 @@ class EmbeddingService:
         embeddings = self.embed_documents_with_sparse([text])
         return embeddings[0]
 
+    def _run_onnx_batch(
+        self,
+        queries: list[str],
+        passages: list[str],
+    ) -> list[float]:
+        """Tokenize query-passage pairs and run ONNX inference."""
+
+        if len(queries) != len(passages):
+            raise ValueError(
+                "Query and passage batch sizes do not match."
+            )
+
+        if not queries:
+            return []
+
+        encoded = self._reranker_tokenizer(
+            queries,
+            passages,
+            padding=True,
+            truncation=True,
+            max_length=self.reranker_max_length,
+            return_tensors="np",
+        )
+
+        model_input_names = {
+            model_input.name
+            for model_input in self._reranker.get_inputs()
+        }
+
+        feed = {
+            name: np.asarray(value)
+            for name, value in encoded.items()
+            if name in model_input_names
+        }
+
+        missing_inputs = model_input_names - set(feed)
+
+        if missing_inputs:
+            raise RuntimeError(
+                "Tokenizer did not provide required ONNX inputs: "
+                f"{sorted(missing_inputs)}"
+            )
+
+        outputs = self._reranker.run(
+            None,
+            feed,
+        )
+
+        if not outputs:
+            raise RuntimeError(
+                "ONNX reranker returned no outputs."
+            )
+
+        scores = np.asarray(
+            outputs[0],
+            dtype=np.float32,
+        ).reshape(-1)
+
+        if len(scores) != len(passages):
+            raise RuntimeError(
+                "ONNX reranker returned an unexpected number "
+                "of scores."
+            )
+
+        if not np.isfinite(scores).all():
+            raise RuntimeError(
+                "ONNX reranker returned invalid relevance scores."
+            )
+
+        return scores.tolist()
+
     def rerank(
         self,
         query: str,
@@ -291,31 +515,66 @@ class EmbeddingService:
         """
         Score each passage against the user's question.
 
-        Higher scores indicate greater relevance.
-        The returned scores follow the original passage order.
+        Higher raw logits indicate greater relevance.
+        Scores follow the original passage order.
         """
 
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("Reranking query cannot be empty.")
-
-        if not passages:
-            return []
-
-        self._validate_texts(passages)
-
-        self._load_reranker()
-
-        pairs = [
-            [query.strip(), passage]
-            for passage in passages
-        ]
+        total_started = time.perf_counter()
+        lock_wait_ms = 0.0
+        inference_ms = 0.0
+        outcome = "success"
 
         try:
-            with self._inference_lock:
-                scores = self._reranker.compute_score(
-                    pairs,
-                    normalize=False,
+            if not isinstance(query, str) or not query.strip():
+                raise ValueError(
+                    "Reranking query cannot be empty."
                 )
+
+            if not passages:
+                return []
+
+            self._validate_texts(passages)
+            self._load_reranker()
+
+            clean_query = query.strip()
+
+            queries = [
+                clean_query
+                for _ in passages
+            ]
+
+            lock_started = time.perf_counter()
+
+            with self._inference_lock:
+                lock_wait_ms = (
+                    time.perf_counter() - lock_started
+                ) * 1000
+
+                inference_started = time.perf_counter()
+
+                try:
+                    scores = []
+
+                    for start in range(
+                        0,
+                        len(passages),
+                        self.reranker_batch_size,
+                    ):
+                        end = (
+                            start + self.reranker_batch_size
+                        )
+
+                        batch_scores = self._run_onnx_batch(
+                            queries[start:end],
+                            passages[start:end],
+                        )
+
+                        scores.extend(batch_scores)
+
+                finally:
+                    inference_ms = (
+                        time.perf_counter() - inference_started
+                    ) * 1000
 
             scores = np.asarray(
                 scores,
@@ -335,10 +594,28 @@ class EmbeddingService:
             return scores.tolist()
 
         except Exception:
+            outcome = "error"
+
             logger.exception(
-                "Cross-encoder reranking failed."
+                "ONNX cross-encoder reranking failed."
             )
             raise
+
+        finally:
+            total_ms = (
+                time.perf_counter() - total_started
+            ) * 1000
+
+            logger.info(
+                "RERANK_PERF engine=onnx_int8 outcome=%s "
+                "passages=%d lock_wait_ms=%.2f "
+                "inference_ms=%.2f total_ms=%.2f",
+                outcome,
+                len(passages) if isinstance(passages, list) else 0,
+                lock_wait_ms,
+                inference_ms,
+                total_ms,
+            )
 
 
 # One shared embedding and reranking service instance.
