@@ -229,10 +229,15 @@ def test_streaming_chat_redacts_question_and_complete_answer(
         if event == "token"
     ]
 
-    assert len(token_events) == 1
-    assert "user@example.com" not in token_events[0]["text"]
-    assert "[EMAIL]" in token_events[0]["text"]
+    # Verify word-level streaming while preserving PII protection.
+    assert len(token_events) > 1
 
+    streamed_text = "".join(
+        payload["text"] for payload in token_events
+    )
+
+    assert "user@example.com" not in streamed_text
+    assert "[EMAIL]" in streamed_text
     # The user message and assistant message must both be persisted
     # with sanitized content.
     persisted_messages = [

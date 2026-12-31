@@ -35,6 +35,7 @@ if not logger.handlers:
     )
     logger.addHandler(chat_log_handler)
 
+
 class ChatService:
     """
     Coordinate document retrieval, AI response generation, and persistence.
@@ -752,14 +753,18 @@ source reference numbers. If the evidence is insufficient, say so.
         """
         Buffer provider output until a sentence boundary is available.
 
-        Only sanitized text is yielded. The final incomplete sentence is
-        also sanitized before it is released.
+        Sanitize the complete sentence before releasing any part of it.
+        Then split the sanitized sentence into word-sized chunks so the
+        frontend can progressively display the response.
+
+        Never release unsanitized provider output.
         """
 
         buffer = ""
         sanitize_calls = 0
         sanitize_seconds = 0.0
         sanitized_chars = 0
+        emitted_chunks = 0
 
         # A boundary requires punctuation followed by whitespace, or a
         # paragraph break. This avoids splitting email addresses at dots.
@@ -767,21 +772,60 @@ source reference numbers. If the evidence is insufficient, say so.
             r"""(?<=[.!?])["')\]]*\s+|\n{2,}"""
         )
 
-        def sanitize_and_measure(raw_chunk):
+        def split_into_word_chunks(safe_text):
+            """
+            Yield word-sized pieces without changing the original text.
+
+            Whitespace before the first word and between words is retained.
+            The final piece also retains any trailing whitespace.
+            """
+
+            nonlocal emitted_chunks
+
+            if not safe_text:
+                return
+
+            word_matches = list(re.finditer(r"\S+", safe_text))
+
+            # Preserve whitespace-only text rather than dropping it.
+            if not word_matches:
+                emitted_chunks += 1
+                yield safe_text
+                return
+
+            for index, match in enumerate(word_matches):
+                # Keep leading whitespace with the first word.
+                chunk_start = 0 if index == 0 else match.start()
+
+                # Keep whitespace between words with the preceding word.
+                if index + 1 < len(word_matches):
+                    chunk_end = word_matches[index + 1].start()
+                else:
+                    chunk_end = len(safe_text)
+
+                chunk = safe_text[chunk_start:chunk_end]
+
+                if chunk:
+                    emitted_chunks += 1
+                    yield chunk
+
+        def sanitize_and_split(raw_text):
             nonlocal sanitize_calls
             nonlocal sanitize_seconds
             nonlocal sanitized_chars
 
             started_at = time.perf_counter()
-            safe_chunk = ChatService._sanitize_text(raw_chunk)
+
+            # Sanitize the complete sentence before splitting it.
+            safe_text = ChatService._sanitize_text(raw_text)
 
             sanitize_seconds += time.perf_counter() - started_at
             sanitize_calls += 1
 
-            if safe_chunk:
-                sanitized_chars += len(safe_chunk)
+            if safe_text:
+                sanitized_chars += len(safe_text)
 
-            return safe_chunk
+            yield from split_into_word_chunks(safe_text)
 
         try:
             for token in tokens:
@@ -796,28 +840,25 @@ source reference numbers. If the evidence is insufficient, say so.
                     if boundary is None:
                         break
 
-                    raw_chunk = buffer[:boundary.end()]
+                    raw_sentence = buffer[:boundary.end()]
                     buffer = buffer[boundary.end():]
 
-                    safe_chunk = sanitize_and_measure(raw_chunk)
+                    # Only sanitized word-sized chunks are yielded.
+                    yield from sanitize_and_split(raw_sentence)
 
-                    if safe_chunk:
-                        yield safe_chunk
-
-            # Sanitize the remaining text before releasing it.
+            # Sanitize the remaining incomplete sentence before releasing it.
             if buffer:
-                safe_chunk = sanitize_and_measure(buffer)
-
-                if safe_chunk:
-                    yield safe_chunk
+                yield from sanitize_and_split(buffer)
 
         finally:
             logger.info(
                 "CHAT_PERF stream_sanitization "
-                "calls=%s elapsed_ms=%.2f sanitized_chars=%s",
+                "calls=%s elapsed_ms=%.2f sanitized_chars=%s "
+                "emitted_chunks=%s",
                 sanitize_calls,
                 sanitize_seconds * 1000,
                 sanitized_chars,
+                emitted_chunks,
             )
 
     def stream_message(
@@ -827,13 +868,7 @@ source reference numbers. If the evidence is insufficient, say so.
         question: str,
         workspace_id: UUID | None = None,
         limit: int = 5,
-    ):  
-        print(
-        "CHAT_PERF_DIAGNOSTIC: stream_message entered",
-        flush=True,
-    )
-
-    # Keep all your existing code below this point unchanged.
+    ):
         """
         Stream a chat turn as (event_name, JSON-ready payload) pairs.
 
@@ -843,6 +878,11 @@ source reference numbers. If the evidence is insufficient, say so.
         This intentionally prevents raw PII from leaking through
         partially generated tokens.
         """
+
+        print(
+            "CHAT_PERF_DIAGNOSTIC: stream_message entered",
+            flush=True,
+        )
 
         from app.db.session import SessionLocal
 
@@ -1025,7 +1065,7 @@ Answer clearly and cite supporting statements using the source numbers.
         # PII-SAFE PROGRESSIVE STREAMING
         #
         # Never send raw provider tokens to the frontend.
-        # Release only sentence-sized, sanitized chunks.
+        # Sanitize complete sentences before releasing their words.
         # Persist exactly the sanitized text that was streamed.
         # ---------------------------------------------------------
 
